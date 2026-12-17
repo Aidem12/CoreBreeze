@@ -1,88 +1,607 @@
 import { invoke } from '@tauri-apps/api/tauri'
 import { db } from './database'
-import {Mode} from './modes'
-import { getModeValue } from './modes'
-import { getModeArgument } from './modes'
+import { Gauge } from './gauge'
+import { HistoryChart } from './chart'
+import {
+    Profile, loadProfiles, saveProfiles, newProfileId, getActiveProfileId, setActiveProfileId, describeProfile,
+    DEFAULT_PROFILE_ID, isDefaultProfile, withDefaultProfile,
+} from './profiles'
+import {
+    Mode, PowerMode, TempSettings, presets, powerModes, clampRpm,
+    RPM_MIN, RPM_MAX, RPM_STEP, RPM_LOW_WARNING, GAUGE_MAX_RPM,
+    TEMP_MIN, TEMP_MAX, RAMP_DEGREES,
+} from './modes'
 
-let on = document.getElementById('turboOn')! as HTMLButtonElement
-
-let off = document.getElementById('turboOff')! as HTMLButtonElement
-
-let slider = document.getElementById('mode-slider')! as HTMLInputElement
-
-let infoMode = document.getElementById('mode-info')! as HTMLAnchorElement
-
-let applyButton = document.getElementById('mode-button') as HTMLButtonElement
-
-let resetButton = document.getElementById('reset-button') as HTMLButtonElement
-
-const turboOn = async ()=>{
-    await invoke('turbo_on')
-    db.setTurbo(true)
-    on.classList.add("button-red-border")
-    off.classList.remove("button-red-border")
-}
-
-const turboOff = async ()=>{
-    await invoke('turbo_off')
-    db.setTurbo(false)
-    off.classList.add("button-red-border")
-    on.classList.remove("button-red-border")
-}
-
-const modeActivation = async ()=>{
-    if(slider.value as Mode === Mode.Off){
-        alert("Pay attention! Turning off the fan can cause overheating of the system.")
+interface FanStatus {
+    cpuRpm: number
+    gpuRpm: number
+    maxFan: boolean
+    mode: Mode
+    targetCpuRpm: number | null
+    targetGpuRpm: number | null
+    temps: {
+        cpu: number | null
+        gpu: number | null
+        bios: number | null
+        cpuLoad: number | null
+        gpuLoad: number | null
     }
-    //await invoke('manual',{ mode: getModeArgument(slider.value as Mode)})
-    //db.setMode(slider.value as Mode) 
+    power: PowerMode | null
 }
 
+type View = 'auto' | 'manual' | 'temp'
 
-on.addEventListener('click', turboOn)
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id)! as T
 
-off.addEventListener('click', turboOff)
+// ---------- Elements ----------
 
+const modeButtons: Record<View, HTMLButtonElement> = {
+    auto: $('mode-auto'),
+    manual: $('mode-manual'),
+    temp: $('mode-temp'),
+}
+const powerButtons: Record<PowerMode, HTMLButtonElement> = {
+    eco: $('power-eco'),
+    balanced: $('power-balanced'),
+    performance: $('power-performance'),
+}
+const maxSwitch = $<HTMLInputElement>('max-switch')
 
-slider.addEventListener('input', () => {
-    infoMode.innerHTML = getModeValue(slider.value as Mode)
-    if(slider.value as Mode === Mode.Unset){
-        applyButton.disabled = true
-    }else{
-        applyButton.disabled = false
+const fans = {
+    cpu: {
+        range: $<HTMLInputElement>('cpu-range'), number: $<HTMLInputElement>('cpu-number'),
+        live: $('cpu-live'), temp: $('cpu-temp'), gauge: new Gauge($('gauge-cpu'), GAUGE_MAX_RPM),
+        chart: new HistoryChart($<HTMLCanvasElement>('cpu-chart')),
+        bigTemp: $('cpu-temp-big'), load: $('cpu-load'), minmax: $('cpu-minmax'),
+    },
+    gpu: {
+        range: $<HTMLInputElement>('gpu-range'), number: $<HTMLInputElement>('gpu-number'),
+        live: $('gpu-live'), temp: $('gpu-temp'), gauge: new Gauge($('gauge-gpu'), GAUGE_MAX_RPM),
+        chart: new HistoryChart($<HTMLCanvasElement>('gpu-chart')),
+        bigTemp: $('gpu-temp-big'), load: $('gpu-load'), minmax: $('gpu-minmax'),
+    },
+}
+type FanKey = keyof typeof fans
+
+const linkFans = $<HTMLInputElement>('link-fans')
+const applyButton = $<HTMLButtonElement>('apply-button')
+const autoApply = $<HTMLButtonElement>('auto-apply')
+const resetButton = $<HTMLButtonElement>('reset-button')
+const statusText = $('status')
+const presetBox = $('presets')
+const logBox = $('log')
+const logPanel = $('log-panel')
+const logToggle = $<HTMLButtonElement>('log-toggle')
+
+const tempRange = $<HTMLInputElement>('temp-range')
+const tempValue = $('temp-value')
+const tempMinRpm = $<HTMLInputElement>('temp-min-rpm')
+const tempMaxRpm = $<HTMLInputElement>('temp-max-rpm')
+const tempUseGpu = $<HTMLInputElement>('temp-use-gpu')
+const tempHint = $('temp-hint')
+const tempApply = $<HTMLButtonElement>('temp-apply')
+
+const autoSubtitle = $('auto-subtitle')
+
+const profileList = $('profile-list')
+const profileForm = $<HTMLFormElement>('profile-form')
+const profileName = $<HTMLInputElement>('profile-name')
+const profileNew = $<HTMLButtonElement>('profile-new')
+const profileTools = $('profile-tools')
+
+const actionButtons = [applyButton, autoApply, tempApply, ...Object.values(powerButtons)]
+
+// ---------- Log ----------
+
+const LOG_LINES = 300
+
+function log(message: string) {
+    const time = new Date().toLocaleTimeString()
+    const lines = (logBox.textContent ? logBox.textContent.split('\n') : [])
+    lines.push(`[${time}] ${message}`)
+    logBox.textContent = lines.slice(-LOG_LINES).join('\n')
+    logBox.scrollTop = logBox.scrollHeight
+}
+
+/** Moves the backend's events (commands sent, BIOS replies, PowerShell output) into the log. */
+async function pullBackendLog() {
+    try {
+        const lines = await invoke<string[]>('take_log')
+        for (const line of lines) log(line)
+    } catch (error) {
+        log(`Could not read the backend log: ${error}`)
+    }
+}
+
+let lastStatus = ''
+
+function showStatus(message: string, isError = false) {
+    if (message !== lastStatus) log(isError ? `Error: ${message}` : message)
+    lastStatus = message
+    statusText.textContent = message
+    statusText.classList.toggle('error', isError)
+    // Errors open the log so the details are in view
+    if (isError) setLogOpen(true)
+}
+
+function setLogOpen(open: boolean) {
+    logPanel.classList.toggle('open', open)
+    logToggle.textContent = open ? 'Log ▾' : 'Log ▸'
+}
+
+// ---------- State shown ----------
+
+let activeMode: Mode = 'auto'
+let busy = false
+
+/** Marks what the fans are doing right now. */
+function showMode(mode: Mode) {
+    activeMode = mode
+    for (const [key, button] of Object.entries(modeButtons)) {
+        button.classList.toggle('active', key === mode)
+    }
+    maxSwitch.checked = mode === 'max'
+}
+
+/** Shows the settings of one mode (without applying it). */
+function showView(view: View) {
+    document.body.classList.remove('view-auto', 'view-manual', 'view-temp')
+    document.body.classList.add(`view-${view}`)
+    for (const [key, button] of Object.entries(modeButtons)) {
+        button.classList.toggle('selected', key === view)
+    }
+}
+
+let currentPower: PowerMode | null = null
+
+function showPower(mode: PowerMode | null) {
+    currentPower = mode
+    for (const [key, button] of Object.entries(powerButtons)) {
+        button.classList.toggle('active', key === mode)
+    }
+    // Auto uses the fan curve of the performance profile
+    autoSubtitle.textContent = mode ? `BIOS curve of ${powerModes[mode]}` : 'BIOS curve of the profile'
+}
+
+/** Shows a temperature, coloured by how close it is to the limit in use. */
+function showTemp(fan: FanKey, value: number | null) {
+    const limit = activeMode === 'temp' ? readTempForm().maxTemp : 85
+    for (const box of [fans[fan].temp, fans[fan].bigTemp]) {
+        box.classList.toggle('warm', value !== null && value >= limit - 10 && value < limit)
+        box.classList.toggle('hot', value !== null && value >= limit)
+    }
+    fans[fan].temp.textContent = value === null ? '– °C' : `${value} °C`
+    fans[fan].bigTemp.textContent = value === null ? '–°' : `${value}°`
+}
+
+function showFan(fan: FanKey, rpm: number | null, temp: number | null, load: number | null) {
+    const f = fans[fan]
+    f.live.textContent = rpm === null ? '–' : String(rpm)
+    f.gauge.set(rpm)
+    showTemp(fan, temp)
+    f.load.textContent = load === null ? '– %' : `${load} %`
+    f.chart.push(temp, load)
+    const range = f.chart.range()
+    f.minmax.textContent = range ? `Min ${range[0]}°   Max ${range[1]}°` : ''
+}
+
+// ---------- Manual speeds ----------
+
+function getSpeed(fan: FanKey) {
+    return clampRpm(Number(fans[fan].range.value))
+}
+
+function setSpeed(fan: FanKey, rpm: number) {
+    const value = String(clampRpm(rpm))
+    fans[fan].range.value = value
+    fans[fan].number.value = value
+}
+
+// ---------- Temperature settings ----------
+
+function readTempForm(): TempSettings {
+    const minRpm = clampRpm(Number(tempMinRpm.value))
+    const maxRpm = clampRpm(Number(tempMaxRpm.value))
+    return {
+        maxTemp: Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(Number(tempRange.value)))),
+        minRpm: Math.min(minRpm, maxRpm),
+        maxRpm,
+        useGpuTemp: tempUseGpu.checked,
+    }
+}
+
+function fillTempForm(settings: TempSettings) {
+    tempRange.value = String(settings.maxTemp)
+    tempMinRpm.value = String(settings.minRpm)
+    tempMaxRpm.value = String(settings.maxRpm)
+    tempUseGpu.checked = settings.useGpuTemp
+    updateTempHint()
+}
+
+function updateTempHint() {
+    const s = readTempForm()
+    tempValue.textContent = String(s.maxTemp)
+    tempHint.textContent =
+        `Up to ${s.maxTemp - RAMP_DEGREES} °C: ${s.minRpm} RPM, rising to ${s.maxRpm} RPM at ${s.maxTemp} °C, ` +
+        `full speed above. ` +
+        (s.useGpuTemp ? 'Each fan follows its own chip.' : 'Both fans follow the CPU.')
+}
+
+// ---------- Actions ----------
+
+/** Runs one backend call at a time and reports its error. */
+async function run(action: () => Promise<void>) {
+    if (busy) return
+    busy = true
+    actionButtons.forEach(b => b.disabled = true)
+    try {
+        await action()
+    } catch (error) {
+        showStatus(String(error), true)
+    } finally {
+        busy = false
+        actionButtons.forEach(b => b.disabled = false)
+        await pullBackendLog()
+    }
+}
+
+async function applyManual(cpuRpm: number, gpuRpm: number, ask = true) {
+    log(`Clicked: Manual (CPU ${cpuRpm} RPM, GPU ${gpuRpm} RPM)`)
+    const lowest = Math.min(cpuRpm, gpuRpm)
+    if (ask && lowest < RPM_LOW_WARNING &&
+        !confirm(`Below ${RPM_LOW_WARNING} RPM the fans may barely cool. Continue?`)) return
+
+    await invoke('set_fan_speeds', { cpuRpm, gpuRpm })
+    db.setSpeeds(cpuRpm, gpuRpm)
+    db.setMode('manual')
+    showMode('manual')
+    showView('manual')
+    showStatus(`Manual · CPU ${cpuRpm} RPM · GPU ${gpuRpm} RPM`)
+}
+
+async function applyTemp(settings: TempSettings) {
+    log(`Clicked: Temperature (limit ${settings.maxTemp} °C, ${settings.minRpm}-${settings.maxRpm} RPM)`)
+    await invoke('set_temp_mode', { ...settings })
+    db.setTempSettings(settings)
+    db.setMode('temp')
+    showMode('temp')
+    showView('temp')
+    showStatus(`Temperature · keeping CPU${settings.useGpuTemp ? ' and GPU' : ''} under ${settings.maxTemp} °C`)
+}
+
+async function applyAuto() {
+    log('Clicked: Auto')
+    await invoke('set_auto')
+    db.setMode('auto')
+    showMode('auto')
+    showView('auto')
+    showStatus('Auto · the BIOS controls the fans')
+}
+
+async function applyMax(on: boolean) {
+    log(`Clicked: Max fan ${on ? 'on' : 'off'}`)
+    await invoke('set_max_fan', { on })
+    db.setMode(on ? 'max' : 'auto')
+    showMode(on ? 'max' : 'auto')
+    showStatus(on ? 'Max fan · both fans at full speed' : 'Auto · the BIOS controls the fans')
+}
+
+async function applyPower(mode: PowerMode) {
+    log(`Clicked: Power mode ${powerModes[mode]}`)
+    await invoke('set_power_mode', { mode })
+    db.setPower(mode)
+    showPower(mode)
+    showStatus(`Power mode · ${powerModes[mode]}`)
+}
+
+let lastReading = ''
+
+async function refreshStatus() {
+    if (busy) return
+    try {
+        const status = await invoke<FanStatus>('get_status')
+        const t = status.temps
+        showFan('cpu', status.cpuRpm, t.cpu ?? t.bios, t.cpuLoad)
+        showFan('gpu', status.gpuRpm, t.gpu, t.gpuLoad)
+        if (status.mode !== activeMode) showMode(status.mode)
+
+        // Log readings only when they change, not every 2 s
+        const show = (v: number | null, unit: string) => v === null ? '?' : `${v}${unit}`
+        const reading = `Reading: CPU ${show(t.cpu, ' °C')} ${show(t.cpuLoad, '%')} ${status.cpuRpm} RPM · ` +
+            `GPU ${show(t.gpu, ' °C')} ${show(t.gpuLoad, '%')} ${status.gpuRpm} RPM · BIOS sensor ${show(t.bios, ' °C')}`
+        if (reading !== lastReading) log(reading)
+        lastReading = reading
+    } catch (error) {
+        showFan('cpu', null, null, null)
+        showFan('gpu', null, null, null)
+        lastReading = ''
+        showStatus(String(error), true)
+    }
+    await pullBackendLog()
+}
+
+// ---------- Wiring ----------
+
+for (const key of Object.keys(fans) as FanKey[]) {
+    const other: FanKey = key === 'cpu' ? 'gpu' : 'cpu'
+    const { range, number } = fans[key]
+    for (const input of [range, number]) {
+        input.min = String(RPM_MIN)
+        input.max = String(RPM_MAX)
+        input.step = String(RPM_STEP)
+    }
+    range.addEventListener('input', () => {
+        setSpeed(key, Number(range.value))
+        if (linkFans.checked) setSpeed(other, Number(range.value))
+    })
+    number.addEventListener('change', () => {
+        setSpeed(key, Number(number.value))
+        if (linkFans.checked) setSpeed(other, getSpeed(key))
+    })
+}
+
+// Presets only fill in the sliders; Apply sends them
+for (const preset of presets) {
+    const button = document.createElement('button')
+    button.className = 'preset'
+    button.textContent = preset.name
+    button.title = `CPU ${preset.cpuRpm} · GPU ${preset.gpuRpm} RPM`
+    button.addEventListener('click', () => {
+        log(`Preset ${preset.name}: CPU ${preset.cpuRpm} RPM, GPU ${preset.gpuRpm} RPM (press Apply to send)`)
+        setSpeed('cpu', preset.cpuRpm)
+        setSpeed('gpu', preset.gpuRpm)
+        renderProfiles()
+    })
+    presetBox.appendChild(button)
+}
+
+tempRange.min = String(TEMP_MIN)
+tempRange.max = String(TEMP_MAX)
+tempRange.step = '1'
+for (const input of [tempMinRpm, tempMaxRpm]) {
+    input.min = String(RPM_MIN)
+    input.max = String(RPM_MAX)
+    input.step = String(RPM_STEP)
+    input.addEventListener('change', () => { input.value = String(clampRpm(Number(input.value))); updateTempHint() })
+}
+for (const input of [tempRange, tempMinRpm, tempMaxRpm, tempUseGpu]) input.addEventListener('input', updateTempHint)
+
+modeButtons.auto.addEventListener('click', () => showView('auto'))
+modeButtons.manual.addEventListener('click', () => showView('manual'))
+modeButtons.temp.addEventListener('click', () => showView('temp'))
+/** A change made by hand. The selected profile stays selected (shown as
+ * changed) until Update saves the change into it or another profile is picked. */
+function manualChange(action: () => Promise<void>) {
+    return run(async () => {
+        await action()
+        renderProfiles()
+    })
+}
+
+autoApply.addEventListener('click', () => manualChange(applyAuto))
+applyButton.addEventListener('click', () => manualChange(() => applyManual(getSpeed('cpu'), getSpeed('gpu'))))
+tempApply.addEventListener('click', () => manualChange(() => applyTemp(readTempForm())))
+maxSwitch.addEventListener('change', () => {
+    const on = maxSwitch.checked
+    maxSwitch.checked = activeMode === 'max' // follow the result, not the click
+    manualChange(() => applyMax(on))
+})
+for (const [mode, button] of Object.entries(powerButtons) as [PowerMode, HTMLButtonElement][]) {
+    button.addEventListener('click', () => manualChange(() => applyPower(mode)))
+}
+
+// ---------- My profiles ----------
+
+// Default starts from the settings earlier versions kept
+let profiles = withDefaultProfile(loadProfiles(), {
+    power: db.getPower(),
+    fan: db.getMode(),
+    manual: db.getSpeeds(),
+    temp: db.getTempSettings(),
+})
+saveProfiles(profiles)
+let activeProfile: string | null = null
+/** Off until the startup profile is applied, so a half-loaded screen is never saved into Default. */
+let autosaveReady = false
+/** What the name form is for: a new profile, or renaming the active one. */
+let formPurpose: 'new' | 'rename' = 'new'
+
+function showActiveProfile(id: string | null) {
+    activeProfile = id
+    setActiveProfileId(id)
+    renderProfiles()
+}
+
+/** While Default is selected, every change goes straight into it. */
+function autosaveDefault() {
+    if (!autosaveReady || activeProfile !== DEFAULT_PROFILE_ID) return
+    const index = profiles.findIndex(isDefaultProfile)
+    if (index < 0 || !hasUnsavedChanges(profiles[index])) return
+    profiles[index] = currentSettings(profiles[index].id, profiles[index].name)
+    saveProfiles(profiles)
+}
+
+function renderProfiles() {
+    autosaveDefault()
+    profileList.replaceChildren(...profiles.map(profile => {
+        const chip = document.createElement('button')
+        chip.className = 'chip profile'
+        chip.classList.toggle('default', isDefaultProfile(profile))
+        const active = profile.id === activeProfile
+        const changed = active && hasUnsavedChanges(profile)
+        chip.classList.toggle('active', active)
+        chip.classList.toggle('changed', changed)
+        chip.textContent = changed ? `${profile.name} •` : profile.name
+        chip.title = describeProfile(profile) + (isDefaultProfile(profile)
+            ? '\nSaves every change by itself'
+            : changed ? '\nChanged since it was saved: Update saves the changes' : '')
+        chip.addEventListener('click', () => run(() => applyProfile(profile)))
+        return chip
+    }))
+    const active = profiles.find(p => p.id === activeProfile)
+    // Default cannot be updated, renamed or deleted: it saves itself
+    profileTools.hidden = !active || isDefaultProfile(active) || !profileForm.hidden
+    $('profile-autosave').hidden = !isDefaultProfile(active) || !profileForm.hidden
+    $('profile-update').classList.toggle('primary', !!active && hasUnsavedChanges(active))
+}
+
+/** The settings as they are on screen, as a profile: the performance profile
+ * and fan mode in use, and the values in the Manual and Temperature panels
+ * (even if not applied yet). */
+function currentSettings(id: string, name: string): Profile {
+    return {
+        id,
+        name,
+        power: currentPower ?? profiles.find(p => p.id === id)?.power ?? null,
+        fan: activeMode,
+        manual: { cpuRpm: getSpeed('cpu'), gpuRpm: getSpeed('gpu') },
+        temp: readTempForm(),
+    }
+}
+
+function hasUnsavedChanges(profile: Profile) {
+    const now = currentSettings(profile.id, profile.name)
+    const settings = (p: Profile) => JSON.stringify([p.power, p.fan, p.manual, p.temp])
+    return settings(now) !== settings(profile)
+}
+
+// Any edit in the panels may change whether the profile has unsaved changes
+document.addEventListener('input', () => renderProfiles())
+document.addEventListener('change', () => renderProfiles())
+
+async function applyProfile(profile: Profile) {
+    log(`Profile "${profile.name}": ${describeProfile(profile)}`)
+    if (profile.power) await applyPower(profile.power)
+    setSpeed('cpu', profile.manual.cpuRpm)
+    setSpeed('gpu', profile.manual.gpuRpm)
+    db.setSpeeds(profile.manual.cpuRpm, profile.manual.gpuRpm)
+    fillTempForm(profile.temp)
+    db.setTempSettings(profile.temp)
+    if (profile.fan === 'manual') await applyManual(profile.manual.cpuRpm, profile.manual.gpuRpm, false)
+    else if (profile.fan === 'temp') await applyTemp(profile.temp)
+    else if (profile.fan === 'max') await applyMax(true)
+    else await applyAuto()
+    showActiveProfile(profile.id)
+    showStatus(`Profile ${profile.name} · ${describeProfile(profile)}`)
+}
+
+function openNameForm(purpose: 'new' | 'rename') {
+    formPurpose = purpose
+    const active = profiles.find(p => p.id === activeProfile)
+    profileName.value = purpose === 'rename' && active ? active.name : ''
+    profileForm.hidden = false
+    profileNew.hidden = true
+    renderProfiles()
+    profileName.focus()
+    profileName.select()
+}
+
+function closeNameForm() {
+    profileForm.hidden = true
+    profileNew.hidden = false
+    renderProfiles()
+}
+
+profileNew.addEventListener('click', () => openNameForm('new'))
+$('profile-rename').addEventListener('click', () => openNameForm('rename'))
+$('profile-cancel').addEventListener('click', closeNameForm)
+profileName.addEventListener('keydown', e => { if (e.key === 'Escape') closeNameForm() })
+
+profileForm.addEventListener('submit', e => {
+    e.preventDefault()
+    const name = profileName.value.trim()
+    if (!name) return profileName.focus()
+    const clash = profiles.find(p => p.name.toLowerCase() === name.toLowerCase() &&
+        !(formPurpose === 'rename' && p.id === activeProfile))
+    if (clash) {
+        showStatus(`There is already a profile called ${clash.name}`, true)
+        return profileName.focus()
+    }
+    if (formPurpose === 'rename') {
+        const active = profiles.find(p => p.id === activeProfile)
+        if (active) {
+            log(`Profile "${active.name}" renamed to "${name}"`)
+            active.name = name
+        }
+    } else {
+        const profile = currentSettings(newProfileId(), name)
+        profiles.push(profile)
+        activeProfile = profile.id
+        log(`Profile "${name}" saved: ${describeProfile(profile)}`)
+        showStatus(`Profile ${name} saved`)
+    }
+    saveProfiles(profiles)
+    closeNameForm()
+    showActiveProfile(activeProfile)
+})
+
+$('profile-update').addEventListener('click', () => {
+    const index = profiles.findIndex(p => p.id === activeProfile)
+    if (index < 0) return
+    profiles[index] = currentSettings(profiles[index].id, profiles[index].name)
+    saveProfiles(profiles)
+    log(`Profile "${profiles[index].name}" updated: ${describeProfile(profiles[index])}`)
+    showStatus(`Profile ${profiles[index].name} updated`)
+    renderProfiles()
+})
+
+$('profile-delete').addEventListener('click', () => {
+    const profile = profiles.find(p => p.id === activeProfile)
+    if (!profile || isDefaultProfile(profile)) return
+    if (!confirm(`Delete the profile "${profile.name}"? Default will be applied.`)) return
+    profiles = profiles.filter(p => p.id !== profile.id)
+    saveProfiles(profiles)
+    log(`Profile "${profile.name}" deleted`)
+    const fallback = profiles.find(isDefaultProfile)!
+    run(() => applyProfile(fallback))
+})
+
+logToggle.addEventListener('click', () => setLogOpen(!logPanel.classList.contains('open')))
+$('log-clear').addEventListener('click', () => { logBox.textContent = '' })
+$('log-copy').addEventListener('click', async () => {
+    try {
+        await navigator.clipboard.writeText(logBox.textContent ?? '')
+        log('Log copied to the clipboard')
+    } catch {
+        log('Could not copy: select the text and press Ctrl+C')
     }
 })
 
-applyButton.addEventListener("click", modeActivation)
+// Puts Default back to its first settings (Auto, power left as it is) and
+// applies it. The user's own profiles are kept.
+resetButton.addEventListener('click', () => run(async () => {
+    db.deleteAll()
+    const index = profiles.findIndex(isDefaultProfile)
+    profiles[index] = {
+        ...profiles[index],
+        power: null,
+        fan: 'auto',
+        manual: db.getSpeeds(),
+        temp: db.getTempSettings(),
+    }
+    saveProfiles(profiles)
+    showPower(null)
+    log('Default profile reset')
+    await applyProfile(profiles[index])
+}))
 
-resetButton.addEventListener("click", async ()=>{
-    db.deleteAll();
-    slider.value = "5"
-    infoMode.innerHTML = getModeValue(slider.value as Mode)
-    on.classList.remove("button-red-border")
-    off.classList.add("button-red-border")
+window.addEventListener('load', async () => {
+    log('fanControl started')
+    const { cpuRpm, gpuRpm } = db.getSpeeds()
+    setSpeed('cpu', cpuRpm)
+    setSpeed('gpu', gpuRpm)
+    fillTempForm(db.getTempSettings())
+    showMode('auto')
+    showPower(null)
+    renderProfiles()
+
+    // Re-apply the profile in use last time, or Default
+    const startup = profiles.find(p => p.id === getActiveProfileId()) ?? profiles.find(isDefaultProfile)!
+    showView(startup.fan === 'max' ? 'auto' : startup.fan)
+    await run(() => applyProfile(startup))
+    if (activeProfile === null) showActiveProfile(startup.id) // even if the BIOS call failed
+    autosaveReady = true
+
+    refreshStatus()
+    setInterval(refreshStatus, 2000)
 })
-
-
-window.addEventListener("load", () => {
-    if(db.getTurbo()){
-        on.classList.add("button-red-border")
-        off.classList.remove("button-red-border")
-    }else{
-        off.classList.add("button-red-border")
-    }
-
-    console.log(db.getMode())
-
-    if(slider.value !== db.getMode() && db.getMode() !== Mode.Unset){ 
-        slider.value = db.getMode()!
-        infoMode.innerHTML = getModeValue(slider.value as Mode)
-        modeActivation()
-    }else{
-        applyButton.disabled = true
-        slider.value = "5"
-        infoMode.innerHTML = getModeValue(slider.value as Mode)
-    }
-    
-});
-

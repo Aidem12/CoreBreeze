@@ -1,34 +1,76 @@
-import { Mode } from "./modes";
+import { Mode, PowerMode, TempSettings, clampRpm, powerModes, TEMP_MIN, TEMP_MAX } from "./modes"
 
-class DB{
+const DEFAULT_TEMP: TempSettings = { maxTemp: 80, minRpm: 2000, maxRpm: 5000, useGpuTemp: true }
 
-    constructor(){
-       if(!("turbo" in localStorage)) localStorage.setItem("turbo", "false")
-       if(!("mode" in localStorage)) localStorage.setItem("mode", Mode.Default)
-        
+// Remembers the last choice so it can be applied again at startup.
+class DB {
+
+    constructor() {
+        if (!("mode" in localStorage) || !["auto", "manual", "temp", "max"].includes(localStorage.getItem("mode")!)) {
+            localStorage.setItem("mode", "auto")
+        }
+        if (!("cpuRpm" in localStorage)) localStorage.setItem("cpuRpm", "3000")
+        if (!("gpuRpm" in localStorage)) localStorage.setItem("gpuRpm", "3000")
+        // Settings from the old profile-based version
+        localStorage.removeItem("turbo")
     }
 
-    setTurbo(value:boolean){
-        localStorage.setItem("turbo",String(value))  //JSON.stringify(value)
+    getMode(): Mode {
+        return localStorage.getItem("mode") as Mode
     }
 
-    getTurbo(){
-        return localStorage.getItem("turbo") === "true"
+    setMode(value: Mode) {
+        localStorage.setItem("mode", value)
     }
 
-    setMode(value:Mode){
-        localStorage.setItem("mode",value)
+    getSpeeds() {
+        return {
+            cpuRpm: clampRpm(Number(localStorage.getItem("cpuRpm"))),
+            gpuRpm: clampRpm(Number(localStorage.getItem("gpuRpm"))),
+        }
     }
 
-    getMode(){
-        return localStorage.getItem("mode")
+    setSpeeds(cpuRpm: number, gpuRpm: number) {
+        localStorage.setItem("cpuRpm", String(cpuRpm))
+        localStorage.setItem("gpuRpm", String(gpuRpm))
     }
 
-    deleteAll(){
-        localStorage.setItem("turbo", "false")
-        localStorage.setItem("mode", Mode.Unset)
+    getTempSettings(): TempSettings {
+        try {
+            const saved = JSON.parse(localStorage.getItem("temp") ?? "null")
+            if (saved) {
+                return {
+                    maxTemp: Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(Number(saved.maxTemp)) || DEFAULT_TEMP.maxTemp)),
+                    minRpm: clampRpm(Number(saved.minRpm)),
+                    maxRpm: clampRpm(Number(saved.maxRpm)),
+                    useGpuTemp: saved.useGpuTemp !== false,
+                }
+            }
+        } catch { /* fall back to the defaults */ }
+        return { ...DEFAULT_TEMP }
+    }
+
+    setTempSettings(value: TempSettings) {
+        localStorage.setItem("temp", JSON.stringify(value))
+    }
+
+    /** Null until a power mode is picked in the app. */
+    getPower(): PowerMode | null {
+        const saved = localStorage.getItem("power")
+        return saved && saved in powerModes ? saved as PowerMode : null
+    }
+
+    setPower(value: PowerMode) {
+        localStorage.setItem("power", value)
+    }
+
+    deleteAll() {
+        localStorage.removeItem("temp")
+        localStorage.removeItem("power")
+        localStorage.setItem("mode", "auto")
+        localStorage.setItem("cpuRpm", "3000")
+        localStorage.setItem("gpuRpm", "3000")
     }
 }
 
 export const db = new DB()
-
