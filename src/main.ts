@@ -443,6 +443,20 @@ function renderProfiles() {
     profileTools.hidden = !active || isDefaultProfile(active) || !profileForm.hidden
     $('profile-autosave').hidden = !isDefaultProfile(active) || !profileForm.hidden
     $('profile-update').classList.toggle('primary', !!active && hasUnsavedChanges(active))
+    updateTrayTooltip(active)
+}
+
+let trayTooltip = ''
+
+/** Hovering the tray icon shows the selected profile and what is running. */
+function updateTrayTooltip(active: Profile | undefined) {
+    const changed = !!active && !isDefaultProfile(active) && hasUnsavedChanges(active)
+    const name = active ? `${active.name}${changed ? ' (not saved)' : ''}` : 'none'
+    const running = describeProfile(currentSettings(active?.id ?? '', active?.name ?? ''))
+    const text = `fanControl · Profile: ${name}\n${running}`
+    if (text === trayTooltip) return
+    trayTooltip = text
+    invoke('set_tray_tooltip', { text }).catch(() => { trayTooltip = '' })
 }
 
 /** The settings as they are on screen, as a profile: the performance profile

@@ -24,6 +24,8 @@ You can download the latest release for **Windows** in the [release page](https:
 
 **My profiles**: save the current performance profile and fan settings under a name ("Desktop", "Gaming"...) and switch between them with one click. The selected profile stays selected while you change things: it shows a dot (•) when the settings on screen differ from what it saved. *Update* saves into it what is on screen (performance profile, fan mode, the Manual speeds and the Temperature settings, applied or not). Without *Update*, the profile keeps what it had: picking it again, or restarting the app, loads the saved settings.
 
+**Tray icon**: minimizing the window hides it in the notification area. Hover the icon to see the selected profile and what it runs; click it to open the window again. Right-click for *Open fanControl* and *Quit* (Quit gives the fans back to the BIOS).
+
 **Monitoring**: each gauge shows a fan's speed and its chip's temperature; the charts show temperature and load for the last 3 minutes. The CPU temperature is the hottest ACPI thermal zone (it updates about every 10 seconds); GPU temperature and load come from `nvidia-smi`. The log at the bottom shows every command sent to the BIOS and its answer.
 
 The BIOS drops a fixed speed after 2 minutes, so the app sends it again every 60 seconds. Auto, and closing the app, hand the fans back to the BIOS (fan level 0, as the Linux `hp-wmi` driver does). A fan level of 0 does not stop the fans, so the app never sends speeds under 1000 RPM.

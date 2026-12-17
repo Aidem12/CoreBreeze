@@ -15,7 +15,10 @@ use serde::Serialize;
 
 mod control;
 use control::*;
-use tauri::Manager;
+use tauri::{
+    AppHandle, CustomMenuItem, Manager, SystemTray, SystemTrayEvent, SystemTrayMenu,
+    SystemTrayMenuItem, WindowEvent,
+};
 
 /// The BIOS drops a manual fan level after a countdown of about 120 s,
 /// so the level is sent again well before that while manual mode is on.
@@ -452,8 +455,69 @@ fn start_controller(script: PathBuf, inner: Arc<Mutex<Inner>>) {
     });
 }
 
+/// Tray icon tooltip: the frontend sends the selected profile.
+#[tauri::command]
+fn set_tray_tooltip(app: AppHandle, text: String) -> Result<(), String> {
+    // Windows cuts tray tooltips at 127 characters
+    let text: String = text.chars().take(120).collect();
+    app.tray_handle().set_tooltip(&text).map_err(|e| e.to_string())
+}
+
+/// Brings the window back from the tray.
+fn show_window(app: &AppHandle) {
+    if let Some(window) = app.get_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Leaves the fans on the BIOS curve rather than at a fixed speed.
+fn release_fans(app: &AppHandle) {
+    let state = app.state::<FanState>();
+    let mut inner = state.inner.lock().unwrap();
+    if inner.target.is_some() {
+        let _ = inner.request(&state.script, "AUTO");
+    }
+    inner.release();
+    inner.helper = None;
+}
+
+fn tray() -> SystemTray {
+    let menu = SystemTrayMenu::new()
+        .add_item(CustomMenuItem::new("open", "Open fanControl"))
+        .add_native_item(SystemTrayMenuItem::Separator)
+        .add_item(CustomMenuItem::new("quit", "Quit"));
+    SystemTray::new().with_tooltip("fanControl").with_menu(menu)
+}
+
 fn main() {
     let app = tauri::Builder::default()
+        .system_tray(tray())
+        .on_system_tray_event(|app, event| match event {
+            SystemTrayEvent::LeftClick { .. } | SystemTrayEvent::DoubleClick { .. } => {
+                show_window(app)
+            }
+            SystemTrayEvent::MenuItemClick { id, .. } => match id.as_str() {
+                "open" => show_window(app),
+                "quit" => {
+                    // exit() skips RunEvent::Exit, so release the fans here
+                    release_fans(app);
+                    app.exit(0);
+                }
+                _ => {}
+            },
+            _ => {}
+        })
+        // Minimizing hides the window: only the tray icon stays
+        .on_window_event(|event| {
+            if let WindowEvent::Resized(_) = event.event() {
+                let window = event.window();
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             // Installed app: next to the executable. `tauri dev` does not
             // always copy resources there, so fall back to the project folder.
@@ -483,21 +547,15 @@ fn main() {
             set_auto,
             set_power_mode,
             set_max_fan,
-            take_log
+            take_log,
+            set_tray_tooltip
         ])
         .build(tauri::generate_context!())
         .expect("error while building application");
 
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
-            // Leave the fans on the BIOS curve rather than at a fixed speed.
-            let state = handle.state::<FanState>();
-            let mut inner = state.inner.lock().unwrap();
-            if inner.target.is_some() {
-                let _ = inner.request(&state.script, "AUTO");
-            }
-            inner.release();
-            inner.helper = None;
+            release_fans(handle);
         }
     });
 }
