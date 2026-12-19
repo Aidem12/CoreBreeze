@@ -1,7 +1,8 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use std::os::windows::process::CommandExt;
 
 use serde::Serialize;
 
+mod autostart;
 mod control;
 use control::*;
 use tauri::{
@@ -455,6 +457,70 @@ fn start_controller(script: PathBuf, inner: Arc<Mutex<Inner>>) {
     });
 }
 
+/// A second copy of the app asks the running one to show its window here.
+const INSTANCE_PORT: u16 = 47913;
+const INSTANCE_HELLO: &[u8] = b"fanControl:show";
+const INSTANCE_REPLY: &[u8] = b"fanControl:ok";
+
+/// Tells the copy already running (if any) to show its window. True if one answered.
+fn wake_running_instance() -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &(std::net::Ipv4Addr::LOCALHOST, INSTANCE_PORT).into(),
+        Duration::from_millis(500),
+    ) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let mut reply = [0u8; INSTANCE_REPLY.len()];
+    stream.write_all(INSTANCE_HELLO).is_ok()
+        && stream.read_exact(&mut reply).is_ok()
+        && reply == INSTANCE_REPLY
+}
+
+fn listen_for_other_instances(listener: TcpListener, app: AppHandle) {
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut hello = [0u8; INSTANCE_HELLO.len()];
+            if stream.read_exact(&mut hello).is_ok() && hello == INSTANCE_HELLO {
+                let _ = stream.write_all(INSTANCE_REPLY);
+                show_window(&app);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    autostart::is_enabled()
+}
+
+/// Start with Windows: a scheduled task that opens the app in the tray at logon.
+#[tauri::command]
+fn set_autostart(on: bool, state: tauri::State<'_, FanState>) -> Result<bool, String> {
+    let result = if on {
+        std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| autostart::enable(&strip_verbatim_prefix(exe)))
+    } else {
+        autostart::disable()
+    };
+    let mut inner = state.inner.lock().unwrap();
+    match &result {
+        Ok(()) if on => {
+            let exe = std::env::current_exe().unwrap_or_default();
+            inner.log(format!("Start with Windows on: {}", exe.display()));
+            if exe.components().any(|c| c.as_os_str() == "debug") {
+                inner.log("Note: this is the development build; install the app and turn it on there");
+            }
+        }
+        Ok(()) => inner.log("Start with Windows off"),
+        Err(e) => inner.log(format!("✗ Start with Windows: {e}")),
+    }
+    result.map(|_| autostart::is_enabled())
+}
+
 /// Tray icon tooltip: the frontend sends the selected profile.
 #[tauri::command]
 fn set_tray_tooltip(app: AppHandle, text: String) -> Result<(), String> {
@@ -492,6 +558,14 @@ fn tray() -> SystemTray {
 }
 
 fn main() {
+    // Only one copy runs: a second one shows the first one's window and quits
+    let instance = match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, INSTANCE_PORT)) {
+        Ok(listener) => Some(listener),
+        Err(_) if wake_running_instance() => return,
+        Err(_) => None, // the port belongs to something else: run anyway
+    };
+    let start_hidden = std::env::args().any(|a| a == autostart::MINIMIZED_ARG);
+
     let app = tauri::Builder::default()
         .system_tray(tray())
         .on_system_tray_event(|app, event| match event {
@@ -518,7 +592,14 @@ fn main() {
                 }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
+            // The window starts hidden; started with Windows, it stays in the tray
+            if !start_hidden {
+                show_window(&app.handle());
+            }
+            if let Some(listener) = instance {
+                listen_for_other_instances(listener, app.handle());
+            }
             // Installed app: next to the executable. `tauri dev` does not
             // always copy resources there, so fall back to the project folder.
             let bundled = app
@@ -548,7 +629,9 @@ fn main() {
             set_power_mode,
             set_max_fan,
             take_log,
-            set_tray_tooltip
+            set_tray_tooltip,
+            get_autostart,
+            set_autostart
         ])
         .build(tauri::generate_context!())
         .expect("error while building application");

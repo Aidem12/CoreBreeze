@@ -26,6 +26,8 @@ You can download the latest release for **Windows** in the [release page](https:
 
 **Tray icon**: minimizing the window hides it in the notification area. Hover the icon to see the selected profile and what it runs; click it to open the window again. Right-click for *Open fanControl* and *Quit* (Quit gives the fans back to the BIOS).
 
+**Start with Windows**: the switch at the top adds a scheduled task that opens fanControl hidden in the tray when you sign in, with administrator rights and no UAC prompt (it also runs on battery). Opening fanControl again while it runs just shows the window that is already open.
+
 **Monitoring**: each gauge shows a fan's speed and its chip's temperature; the charts show temperature and load for the last 3 minutes. The CPU temperature is the hottest ACPI thermal zone (it updates about every 10 seconds); GPU temperature and load come from `nvidia-smi`. The log at the bottom shows every command sent to the BIOS and its answer.
 
 The BIOS drops a fixed speed after 2 minutes, so the app sends it again every 60 seconds. Auto, and closing the app, hand the fans back to the BIOS (fan level 0, as the Linux `hp-wmi` driver does). A fan level of 0 does not stop the fans, so the app never sends speeds under 1000 RPM.

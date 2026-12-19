@@ -386,6 +386,22 @@ maxSwitch.addEventListener('change', () => {
     maxSwitch.checked = activeMode === 'max' // follow the result, not the click
     manualChange(() => applyMax(on))
 })
+// Start with Windows: the backend adds or removes a logon task
+const autostartSwitch = $('autostart-switch') as HTMLInputElement
+autostartSwitch.addEventListener('change', () => run(async () => {
+    const on = autostartSwitch.checked
+    try {
+        autostartSwitch.checked = await invoke<boolean>('set_autostart', { on })
+        showStatus(autostartSwitch.checked
+            ? 'fanControl will start in the tray when you sign in to Windows'
+            : 'fanControl will not start with Windows')
+    } catch (e) {
+        autostartSwitch.checked = !on
+        showStatus(`Could not change Start with Windows: ${e}`, true)
+    }
+}))
+invoke<boolean>('get_autostart').then(on => { autostartSwitch.checked = on }).catch(() => {})
+
 for (const [mode, button] of Object.entries(powerButtons) as [PowerMode, HTMLButtonElement][]) {
     button.addEventListener('click', () => manualChange(() => applyPower(mode)))
 }
