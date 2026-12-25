@@ -8,7 +8,7 @@
   },
   "package": {
     "productName": "CoreBreeze",
-    "version": "3.4.0"
+    "version": "3.4.1"
   },
   "tauri": {
     "allowlist": {
@@ -33,6 +33,11 @@
       "icon": [
         "icons/icon.ico"
       ],
+      "windows": {
+        "nsis": {
+          "installerIcon": "icons/icon.ico"
+        }
+      },
       "resources":[
         "./omen-hub-but-better/OmenHwCtl.ps1",
         "./omen-hub-but-better/FanService.ps1",

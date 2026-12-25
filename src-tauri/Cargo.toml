@@ -1,6 +1,6 @@
 [package]
 name = "CoreBreeze"
-version = "3.4.0"
+version = "3.4.1"
 description = "Fan control for HP Victus 16 laptops"
 authors = ["Giacomix02", "Aidem12"]
 license = "GPL-3.0-only"

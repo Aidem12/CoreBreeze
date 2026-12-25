@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Thicker lines, for 32 px and below: title bar, taskbar, tray -->
+  <rect width="256" height="256" rx="56" fill="#17171b"/>
+  <g stroke="#ff3b3b" stroke-width="28">
+    <path d="M104 24V48M168 24V48M104 208V232M168 208V232M24 104H48M24 152H48"/>
+    <path d="M216 72A24 24 0 0 0 192 48H72A24 24 0 0 0 48 72V184A24 24 0 0 0 72 208H192A24 24 0 0 0 216 184"/>
+  </g>
+  <path d="M104 88H152A20 20 0 0 1 152 128H104M152 128H160A20 20 0 0 1 160 168H104V88" stroke="#ececf0" stroke-width="24"/>
+</svg>

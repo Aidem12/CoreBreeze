@@ -68,9 +68,21 @@ svg {
 }
 
 .brand-icon {
-  width: 26px;
-  height: 26px;
-  color: var(--accent);
+  width: 30px;
+  height: 32px;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.brand-c {
+  stroke: var(--accent);
+  stroke-width: 28;
+}
+
+.brand-b {
+  stroke: var(--text);
+  stroke-width: 24;
 }
 
 .brand-name {

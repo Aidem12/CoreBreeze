@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <!-- CoreBreeze: a chip open on the right (C) and two air streams (B). Used from 40 px up -->
+  <rect width="256" height="256" rx="56" fill="#17171b"/>
+  <g stroke="#ff3b3b" stroke-width="19">
+    <path d="M100 28V52M100 204V228M160 28V52M160 204V228M28 98H52M28 158H52"/>
+    <path d="M208 76A24 24 0 0 0 184 52H80A28 28 0 0 0 52 80V176A28 28 0 0 0 80 204H184A24 24 0 0 0 208 180"/>
+  </g>
+  <path d="M98 116V82H149A17 17 0 0 1 149 116H124M98 140V174H159A17 17 0 0 0 159 140H124" stroke="#ececf0" stroke-width="17"/>
+</svg>
