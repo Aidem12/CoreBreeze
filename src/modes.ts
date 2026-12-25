@@ -15,10 +15,16 @@ export type PowerMode = "eco" | "balanced" | "performance"
 // Temperature mode limits (the backend checks them too)
 export const TEMP_MIN = 50
 export const TEMP_MAX = 95
-/** The fans start rising this many degrees below the limit (RAMP_DEGREES in control.rs). */
-export const RAMP_DEGREES = 20
+export const START_MIN = 40
+/** Least degrees between the start and the limit (RANGE_MIN in control.rs). */
+export const RANGE_MIN = 10
+/** Where the start was before it could be chosen: this far below the limit. */
+const RANGE_DEFAULT = 20
+/** Where in the range the temperature is held (AIM in control.rs). */
+export const TEMP_AIM = 0.65
 
 export interface TempSettings {
+    startTemp: number
     maxTemp: number
     minRpm: number
     maxRpm: number
@@ -51,4 +57,10 @@ export function clampRpm(value: number): number {
     if (!Number.isFinite(value)) return RPM_MIN
     const stepped = Math.round(value / RPM_STEP) * RPM_STEP
     return Math.min(RPM_MAX, Math.max(RPM_MIN, stepped))
+}
+
+/** Keeps a start temperature inside what its limit allows. */
+export function clampStart(value: unknown, maxTemp: number): number {
+    const start = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : maxTemp - RANGE_DEFAULT
+    return Math.max(START_MIN, Math.min(maxTemp - RANGE_MIN, start))
 }

@@ -1,6 +1,6 @@
-import { Mode, PowerMode, TempSettings, clampRpm, powerModes, TEMP_MIN, TEMP_MAX } from "./modes"
+import { Mode, PowerMode, TempSettings, clampRpm, clampStart, powerModes, TEMP_MIN, TEMP_MAX } from "./modes"
 
-const DEFAULT_TEMP: TempSettings = { maxTemp: 80, minRpm: 2000, maxRpm: 5000, useGpuTemp: true }
+const DEFAULT_TEMP: TempSettings = { startTemp: 60, maxTemp: 80, minRpm: 2000, maxRpm: 5000, useGpuTemp: true }
 
 // Remembers the last choice so it can be applied again at startup.
 class DB {
@@ -39,8 +39,10 @@ class DB {
         try {
             const saved = JSON.parse(localStorage.getItem("temp") ?? "null")
             if (saved) {
+                const maxTemp = Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(Number(saved.maxTemp)) || DEFAULT_TEMP.maxTemp))
                 return {
-                    maxTemp: Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(Number(saved.maxTemp)) || DEFAULT_TEMP.maxTemp)),
+                    startTemp: clampStart(saved.startTemp, maxTemp),
+                    maxTemp,
                     minRpm: clampRpm(Number(saved.minRpm)),
                     maxRpm: clampRpm(Number(saved.maxRpm)),
                     useGpuTemp: saved.useGpuTemp !== false,

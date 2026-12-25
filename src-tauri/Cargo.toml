@@ -1,10 +1,10 @@
 [package]
-name = "fanControl"
-version = "3.2.0"
-description = "fanControl"
-authors = ["Giacomix"]
-license = ""
-repository = ""
+name = "CoreBreeze"
+version = "3.4.0"
+description = "Fan control for HP Victus 16 laptops"
+authors = ["Giacomix02", "Aidem12"]
+license = "GPL-3.0-only"
+repository = "https://github.com/Aidem12/CoreBreeze"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -17,6 +17,9 @@ tauri-build = { version = "1.5", features = [] }
 tauri = { version = "1.5", features = [ "dialog-message", "dialog-save", "shell-open", "system-tray"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.48", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # this feature is used for production builds or when `devPath` points to the filesystem

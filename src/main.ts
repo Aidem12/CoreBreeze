@@ -4,12 +4,12 @@ import { Gauge } from './gauge'
 import { HistoryChart } from './chart'
 import {
     Profile, loadProfiles, saveProfiles, newProfileId, getActiveProfileId, setActiveProfileId, describeProfile,
-    DEFAULT_PROFILE_ID, isDefaultProfile, withDefaultProfile,
+    DEFAULT_PROFILE_ID, isDefaultProfile, withDefaultProfile, getLearned, setLearned,
 } from './profiles'
 import {
-    Mode, PowerMode, TempSettings, presets, powerModes, clampRpm,
+    Mode, PowerMode, TempSettings, presets, powerModes, clampRpm, clampStart,
     RPM_MIN, RPM_MAX, RPM_STEP, RPM_LOW_WARNING, GAUGE_MAX_RPM,
-    TEMP_MIN, TEMP_MAX, RAMP_DEGREES,
+    TEMP_MIN, TEMP_MAX, START_MIN, RANGE_MIN, TEMP_AIM,
 } from './modes'
 
 interface FanStatus {
@@ -19,14 +19,19 @@ interface FanStatus {
     mode: Mode
     targetCpuRpm: number | null
     targetGpuRpm: number | null
+    /** Start and limit of the temperature mode in use. */
+    tempRange: [number, number] | null
     temps: {
         cpu: number | null
         gpu: number | null
         bios: number | null
         cpuLoad: number | null
+        cpuMhz: number | null
         gpuLoad: number | null
     }
     power: PowerMode | null
+    learnedCpuRpm: number | null
+    learnedGpuRpm: number | null
 }
 
 type View = 'auto' | 'manual' | 'temp'
@@ -75,6 +80,7 @@ const logToggle = $<HTMLButtonElement>('log-toggle')
 
 const tempRange = $<HTMLInputElement>('temp-range')
 const tempValue = $('temp-value')
+const tempStart = $<HTMLInputElement>('temp-start')
 const tempMinRpm = $<HTMLInputElement>('temp-min-rpm')
 const tempMaxRpm = $<HTMLInputElement>('temp-max-rpm')
 const tempUseGpu = $<HTMLInputElement>('temp-use-gpu')
@@ -88,8 +94,6 @@ const profileForm = $<HTMLFormElement>('profile-form')
 const profileName = $<HTMLInputElement>('profile-name')
 const profileNew = $<HTMLButtonElement>('profile-new')
 const profileTools = $('profile-tools')
-
-const actionButtons = [applyButton, autoApply, tempApply, ...Object.values(powerButtons)]
 
 // ---------- Log ----------
 
@@ -131,8 +135,10 @@ function setLogOpen(open: boolean) {
 
 // ---------- State shown ----------
 
+/** What the fans are doing, as the backend reports it. Only shown, never saved. */
 let activeMode: Mode = 'auto'
-let busy = false
+/** What the user picked, by hand or with a profile. This is what profiles save. */
+const chosen: { power: PowerMode | null, fan: Mode } = { power: null, fan: 'auto' }
 
 /** Marks what the fans are doing right now. */
 function showMode(mode: Mode) {
@@ -152,15 +158,28 @@ function showView(view: View) {
     }
 }
 
-let currentPower: PowerMode | null = null
-
 function showPower(mode: PowerMode | null) {
-    currentPower = mode
     for (const [key, button] of Object.entries(powerButtons)) {
         button.classList.toggle('active', key === mode)
     }
     // Auto uses the fan curve of the performance profile
     autoSubtitle.textContent = mode ? `BIOS curve of ${powerModes[mode]}` : 'BIOS curve of the profile'
+}
+
+/** The fixed line at the top: what the backend has on, not what was clicked. */
+function showCurrent(status: FanStatus | null) {
+    if (!status) {
+        $('current-fan').textContent = 'BIOS (sleeping or waking up)'
+        return
+    }
+    $('current-power').textContent = status.power ? powerModes[status.power] : 'not set'
+    const { mode, tempRange, targetCpuRpm, targetGpuRpm } = status
+    $('current-fan').textContent = {
+        auto: 'Auto (BIOS curve)',
+        manual: `Manual ${targetCpuRpm} / ${targetGpuRpm} RPM`,
+        temp: `Temperature ${tempRange?.join('-')} °C`,
+        max: 'Max fan',
+    }[mode]
 }
 
 /** Shows a temperature, coloured by how close it is to the limit in use. */
@@ -172,6 +191,10 @@ function showTemp(fan: FanKey, value: number | null) {
     }
     fans[fan].temp.textContent = value === null ? '– °C' : `${value} °C`
     fans[fan].bigTemp.textContent = value === null ? '–°' : `${value}°`
+}
+
+function showCpuSpeed(mhz: number | null) {
+    $('cpu-ghz').textContent = mhz === null ? '– GHz' : `${(mhz / 1000).toFixed(1)} GHz`
 }
 
 function showFan(fan: FanKey, rpm: number | null, temp: number | null, load: number | null) {
@@ -202,8 +225,10 @@ function setSpeed(fan: FanKey, rpm: number) {
 function readTempForm(): TempSettings {
     const minRpm = clampRpm(Number(tempMinRpm.value))
     const maxRpm = clampRpm(Number(tempMaxRpm.value))
+    const maxTemp = Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(Number(tempRange.value))))
     return {
-        maxTemp: Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(Number(tempRange.value)))),
+        startTemp: clampStart(tempStart.value ? Number(tempStart.value) : null, maxTemp),
+        maxTemp,
         minRpm: Math.min(minRpm, maxRpm),
         maxRpm,
         useGpuTemp: tempUseGpu.checked,
@@ -212,6 +237,7 @@ function readTempForm(): TempSettings {
 
 function fillTempForm(settings: TempSettings) {
     tempRange.value = String(settings.maxTemp)
+    tempStart.value = String(settings.startTemp)
     tempMinRpm.value = String(settings.minRpm)
     tempMaxRpm.value = String(settings.maxRpm)
     tempUseGpu.checked = settings.useGpuTemp
@@ -222,27 +248,34 @@ function updateTempHint() {
     const s = readTempForm()
     tempValue.textContent = String(s.maxTemp)
     tempHint.textContent =
-        `Up to ${s.maxTemp - RAMP_DEGREES} °C: ${s.minRpm} RPM, rising to ${s.maxRpm} RPM at ${s.maxTemp} °C, ` +
-        `full speed above. ` +
-        (s.useGpuTemp ? 'Each fan follows its own chip.' : 'Both fans follow the CPU.')
+        `Finds the speed that holds about ${Math.round(s.startTemp + TEMP_AIM * (s.maxTemp - s.startTemp))} °C. ` +
+        `Above ${s.maxTemp} °C it opens gradually to full speed.`
 }
 
 // ---------- Actions ----------
 
-/** Runs one backend call at a time and reports its error. */
-async function run(action: () => Promise<void>) {
-    if (busy) return
-    busy = true
-    actionButtons.forEach(b => b.disabled = true)
-    try {
-        await action()
-    } catch (error) {
-        showStatus(String(error), true)
-    } finally {
-        busy = false
-        actionButtons.forEach(b => b.disabled = false)
+/** Actions clicked and not finished yet. */
+let pending = 0
+/** Actions finished so far: a status asked for before one of them is old. */
+let finished = 0
+let queue: Promise<void> = Promise.resolve()
+
+/** Runs the actions one at a time, in the order they were clicked, and reports
+ * their errors. A click made while another action runs waits for its turn. */
+function run(action: () => Promise<void>) {
+    pending++
+    queue = queue.then(async () => {
+        try {
+            await action()
+        } catch (error) {
+            showStatus(String(error), true)
+        }
+        pending--
+        finished++
         await pullBackendLog()
-    }
+        await refreshCurrent()
+    })
+    return queue
 }
 
 async function applyManual(cpuRpm: number, gpuRpm: number, ask = true) {
@@ -251,7 +284,11 @@ async function applyManual(cpuRpm: number, gpuRpm: number, ask = true) {
     if (ask && lowest < RPM_LOW_WARNING &&
         !confirm(`Below ${RPM_LOW_WARNING} RPM the fans may barely cool. Continue?`)) return
 
+    // A profile applied since the click may have moved the sliders
+    setSpeed('cpu', cpuRpm)
+    setSpeed('gpu', gpuRpm)
     await invoke('set_fan_speeds', { cpuRpm, gpuRpm })
+    chosen.fan = 'manual'
     db.setSpeeds(cpuRpm, gpuRpm)
     db.setMode('manual')
     showMode('manual')
@@ -260,18 +297,22 @@ async function applyManual(cpuRpm: number, gpuRpm: number, ask = true) {
 }
 
 async function applyTemp(settings: TempSettings) {
-    log(`Clicked: Temperature (limit ${settings.maxTemp} °C, ${settings.minRpm}-${settings.maxRpm} RPM)`)
-    await invoke('set_temp_mode', { ...settings })
+    log(`Clicked: Temperature (${settings.startTemp}-${settings.maxTemp} °C, ${settings.minRpm}-${settings.maxRpm} RPM)`)
+    fillTempForm(settings)
+    const learned = getLearned(activeProfile ?? '', settings)
+    await invoke('set_temp_mode', { ...settings, learnedCpuRpm: learned.cpuRpm, learnedGpuRpm: learned.gpuRpm })
+    chosen.fan = 'temp'
     db.setTempSettings(settings)
     db.setMode('temp')
     showMode('temp')
     showView('temp')
-    showStatus(`Temperature · keeping CPU${settings.useGpuTemp ? ' and GPU' : ''} under ${settings.maxTemp} °C`)
+    showStatus(`Temperature · holding CPU${settings.useGpuTemp ? ' and GPU' : ''} within ${settings.startTemp}-${settings.maxTemp} °C`)
 }
 
 async function applyAuto() {
     log('Clicked: Auto')
     await invoke('set_auto')
+    chosen.fan = 'auto'
     db.setMode('auto')
     showMode('auto')
     showView('auto')
@@ -281,6 +322,7 @@ async function applyAuto() {
 async function applyMax(on: boolean) {
     log(`Clicked: Max fan ${on ? 'on' : 'off'}`)
     await invoke('set_max_fan', { on })
+    chosen.fan = on ? 'max' : 'auto'
     db.setMode(on ? 'max' : 'auto')
     showMode(on ? 'max' : 'auto')
     showStatus(on ? 'Max fan · both fans at full speed' : 'Auto · the BIOS controls the fans')
@@ -289,6 +331,7 @@ async function applyMax(on: boolean) {
 async function applyPower(mode: PowerMode) {
     log(`Clicked: Power mode ${powerModes[mode]}`)
     await invoke('set_power_mode', { mode })
+    chosen.power = mode
     db.setPower(mode)
     showPower(mode)
     showStatus(`Power mode · ${powerModes[mode]}`)
@@ -296,12 +339,43 @@ async function applyPower(mode: PowerMode) {
 
 let lastReading = ''
 
-async function refreshStatus() {
-    if (busy) return
+/** Keeps the speeds the temperature mode found with the profile in use. */
+function rememberLearned(status: FanStatus) {
+    if (!activeProfile || chosen.fan !== 'temp' || status.mode !== 'temp') return
+    const profile = profiles.find(p => p.id === activeProfile)
+    // Trying out other temperatures does not replace what the profile knows
+    if (!profile || hasUnsavedChanges(profile)) return
+    const known = getLearned(profile.id, profile.temp)
+    const cpuRpm = status.learnedCpuRpm ?? known.cpuRpm
+    const gpuRpm = status.learnedGpuRpm ?? known.gpuRpm
+    if (cpuRpm !== known.cpuRpm || gpuRpm !== known.gpuRpm) setLearned(profile.id, profile.temp, { cpuRpm, gpuRpm })
+}
+
+/** Updates the fixed line right after a click, without waiting for the next reading. */
+async function refreshCurrent() {
+    const before = finished
     try {
-        const status = await invoke<FanStatus>('get_status')
+        const status = await invoke<FanStatus | null>('get_status')
+        if (!pending && finished === before) showCurrent(status)
+    } catch {
+        // refreshStatus reports it
+    }
+}
+
+async function refreshStatus() {
+    if (pending) return
+    const before = finished
+    try {
+        const status = await invoke<FanStatus | null>('get_status')
+        // A click changed things meanwhile
+        if (pending || finished !== before) return await pullBackendLog()
+        showCurrent(status)
+        // No readings around a sleep
+        if (!status) return await pullBackendLog()
+        rememberLearned(status)
         const t = status.temps
         showFan('cpu', status.cpuRpm, t.cpu ?? t.bios, t.cpuLoad)
+        showCpuSpeed(t.cpuMhz)
         showFan('gpu', status.gpuRpm, t.gpu, t.gpuLoad)
         if (status.mode !== activeMode) showMode(status.mode)
 
@@ -313,7 +387,9 @@ async function refreshStatus() {
         lastReading = reading
     } catch (error) {
         showFan('cpu', null, null, null)
+        showCpuSpeed(null)
         showFan('gpu', null, null, null)
+        $('current-power').textContent = $('current-fan').textContent = 'unknown'
         lastReading = ''
         showStatus(String(error), true)
     }
@@ -358,13 +434,18 @@ for (const preset of presets) {
 tempRange.min = String(TEMP_MIN)
 tempRange.max = String(TEMP_MAX)
 tempRange.step = '1'
+tempStart.min = String(START_MIN)
+tempStart.max = String(TEMP_MAX - RANGE_MIN)
+for (const input of [tempRange, tempStart]) {
+    input.addEventListener('change', () => { tempStart.value = String(readTempForm().startTemp); updateTempHint() })
+}
 for (const input of [tempMinRpm, tempMaxRpm]) {
     input.min = String(RPM_MIN)
     input.max = String(RPM_MAX)
     input.step = String(RPM_STEP)
     input.addEventListener('change', () => { input.value = String(clampRpm(Number(input.value))); updateTempHint() })
 }
-for (const input of [tempRange, tempMinRpm, tempMaxRpm, tempUseGpu]) input.addEventListener('input', updateTempHint)
+for (const input of [tempRange, tempStart, tempMinRpm, tempMaxRpm, tempUseGpu]) input.addEventListener('input', updateTempHint)
 
 modeButtons.auto.addEventListener('click', () => showView('auto'))
 modeButtons.manual.addEventListener('click', () => showView('manual'))
@@ -379,8 +460,15 @@ function manualChange(action: () => Promise<void>) {
 }
 
 autoApply.addEventListener('click', () => manualChange(applyAuto))
-applyButton.addEventListener('click', () => manualChange(() => applyManual(getSpeed('cpu'), getSpeed('gpu'))))
-tempApply.addEventListener('click', () => manualChange(() => applyTemp(readTempForm())))
+// The values are read at the click: the action may have to wait for its turn
+applyButton.addEventListener('click', () => {
+    const cpuRpm = getSpeed('cpu'), gpuRpm = getSpeed('gpu')
+    manualChange(() => applyManual(cpuRpm, gpuRpm))
+})
+tempApply.addEventListener('click', () => {
+    const settings = readTempForm()
+    manualChange(() => applyTemp(settings))
+})
 maxSwitch.addEventListener('change', () => {
     const on = maxSwitch.checked
     maxSwitch.checked = activeMode === 'max' // follow the result, not the click
@@ -393,8 +481,8 @@ autostartSwitch.addEventListener('change', () => run(async () => {
     try {
         autostartSwitch.checked = await invoke<boolean>('set_autostart', { on })
         showStatus(autostartSwitch.checked
-            ? 'fanControl will start in the tray when you sign in to Windows'
-            : 'fanControl will not start with Windows')
+            ? 'CoreBreeze will start in the tray when you sign in to Windows'
+            : 'CoreBreeze will not start with Windows')
     } catch (e) {
         autostartSwitch.checked = !on
         showStatus(`Could not change Start with Windows: ${e}`, true)
@@ -417,8 +505,6 @@ let profiles = withDefaultProfile(loadProfiles(), {
 })
 saveProfiles(profiles)
 let activeProfile: string | null = null
-/** Off until the startup profile is applied, so a half-loaded screen is never saved into Default. */
-let autosaveReady = false
 /** What the name form is for: a new profile, or renaming the active one. */
 let formPurpose: 'new' | 'rename' = 'new'
 
@@ -430,7 +516,7 @@ function showActiveProfile(id: string | null) {
 
 /** While Default is selected, every change goes straight into it. */
 function autosaveDefault() {
-    if (!autosaveReady || activeProfile !== DEFAULT_PROFILE_ID) return
+    if (activeProfile !== DEFAULT_PROFILE_ID) return
     const index = profiles.findIndex(isDefaultProfile)
     if (index < 0 || !hasUnsavedChanges(profiles[index])) return
     profiles[index] = currentSettings(profiles[index].id, profiles[index].name)
@@ -469,21 +555,21 @@ function updateTrayTooltip(active: Profile | undefined) {
     const changed = !!active && !isDefaultProfile(active) && hasUnsavedChanges(active)
     const name = active ? `${active.name}${changed ? ' (not saved)' : ''}` : 'none'
     const running = describeProfile(currentSettings(active?.id ?? '', active?.name ?? ''))
-    const text = `fanControl · Profile: ${name}\n${running}`
+    const text = `CoreBreeze · Profile: ${name}\n${running}`
     if (text === trayTooltip) return
     trayTooltip = text
     invoke('set_tray_tooltip', { text }).catch(() => { trayTooltip = '' })
 }
 
-/** The settings as they are on screen, as a profile: the performance profile
- * and fan mode in use, and the values in the Manual and Temperature panels
- * (even if not applied yet). */
+/** The settings as a profile: the performance profile and fan mode the user
+ * picked, and the values in the Manual and Temperature panels (even if not
+ * applied yet). */
 function currentSettings(id: string, name: string): Profile {
     return {
         id,
         name,
-        power: currentPower ?? profiles.find(p => p.id === id)?.power ?? null,
-        fan: activeMode,
+        power: chosen.power,
+        fan: chosen.fan,
         manual: { cpuRpm: getSpeed('cpu'), gpuRpm: getSpeed('gpu') },
         temp: readTempForm(),
     }
@@ -501,17 +587,22 @@ document.addEventListener('change', () => renderProfiles())
 
 async function applyProfile(profile: Profile) {
     log(`Profile "${profile.name}": ${describeProfile(profile)}`)
-    if (profile.power) await applyPower(profile.power)
+    // First the whole choice, at once: if the BIOS then fails, or something else
+    // changes the fans, no profile is saved with a mix of two
+    chosen.power = profile.power
+    chosen.fan = profile.fan
     setSpeed('cpu', profile.manual.cpuRpm)
     setSpeed('gpu', profile.manual.gpuRpm)
     db.setSpeeds(profile.manual.cpuRpm, profile.manual.gpuRpm)
     fillTempForm(profile.temp)
     db.setTempSettings(profile.temp)
+    showActiveProfile(profile.id)
+
+    if (profile.power) await applyPower(profile.power)
     if (profile.fan === 'manual') await applyManual(profile.manual.cpuRpm, profile.manual.gpuRpm, false)
     else if (profile.fan === 'temp') await applyTemp(profile.temp)
     else if (profile.fan === 'max') await applyMax(true)
     else await applyAuto()
-    showActiveProfile(profile.id)
     showStatus(`Profile ${profile.name} · ${describeProfile(profile)}`)
 }
 
@@ -581,6 +672,7 @@ $('profile-delete').addEventListener('click', () => {
     if (!confirm(`Delete the profile "${profile.name}"? Default will be applied.`)) return
     profiles = profiles.filter(p => p.id !== profile.id)
     saveProfiles(profiles)
+    setLearned(profile.id, profile.temp, null)
     log(`Profile "${profile.name}" deleted`)
     const fallback = profiles.find(isDefaultProfile)!
     run(() => applyProfile(fallback))
@@ -588,6 +680,9 @@ $('profile-delete').addEventListener('click', () => {
 
 logToggle.addEventListener('click', () => setLogOpen(!logPanel.classList.contains('open')))
 $('log-clear').addEventListener('click', () => { logBox.textContent = '' })
+$('log-file').addEventListener('click', () => {
+    invoke('show_log_file').catch(error => showStatus(`Could not show the log file: ${error}`, true))
+})
 $('log-copy').addEventListener('click', async () => {
     try {
         await navigator.clipboard.writeText(logBox.textContent ?? '')
@@ -616,7 +711,7 @@ resetButton.addEventListener('click', () => run(async () => {
 }))
 
 window.addEventListener('load', async () => {
-    log('fanControl started')
+    log('CoreBreeze started')
     const { cpuRpm, gpuRpm } = db.getSpeeds()
     setSpeed('cpu', cpuRpm)
     setSpeed('gpu', gpuRpm)
@@ -629,8 +724,6 @@ window.addEventListener('load', async () => {
     const startup = profiles.find(p => p.id === getActiveProfileId()) ?? profiles.find(isDefaultProfile)!
     showView(startup.fan === 'max' ? 'auto' : startup.fan)
     await run(() => applyProfile(startup))
-    if (activeProfile === null) showActiveProfile(startup.id) // even if the BIOS call failed
-    autosaveReady = true
 
     refreshStatus()
     setInterval(refreshStatus, 2000)

@@ -9,7 +9,7 @@
 #   MAX <0|1>        -> OK          (BIOS "max fan speed" switch)
 #   AUTO             -> OK          (fans back on the BIOS curve)
 #   POWER <0|1|3>    -> OK          (HP thermal profile: 0 balanced, 1 performance, 3 eco/quiet)
-#   TEMP             -> OK <cpuC> <biosC> <cpuLoad%>  (-1 if unknown)
+#   TEMP             -> OK <cpuC> <biosC> <cpuLoad%> <cpuMHz>  (-1 if unknown)
 #   GPUTEMP          -> OK <gpuC> <gpuLoad%>          (NVIDIA GPU via nvidia-smi, -1 if unknown)
 #
 # Codes for the Victus 16-d/16-e (boards 88EE, 88F8, 8A25, 8A26) as used by
@@ -83,6 +83,30 @@ function ConvertTo-Level([String] $Text) {
     return [Byte] $Value
 }
 
+# Speed of the fastest core [MHz] since the previous call, turbo included; -1
+# the first time. Cores that were almost idle do not count.
+$LastClocks = @{}
+function Get-CpuMhz {
+    $Best = -1
+    $Cores = @(Get-CimInstance -ClassName 'Win32_PerfRawData_Counters_ProcessorInformation' -CimSession $Session `
+        -Property Name, ActualFrequency, ActualFrequency_Base | Where-Object { $_.Name -notlike '*_Total' })
+    $Worked = @(foreach($Core in $Cores) {
+        $Last = $LastClocks[$Core.Name]
+        $LastClocks[$Core.Name] = $Core
+        If($Last) {
+            # The base counter is 32 bits and wraps around
+            $Base = ([Int64] $Core.ActualFrequency_Base - [Int64] $Last.ActualFrequency_Base) -band 0xFFFFFFFFL
+            $Sum = [Double] $Core.ActualFrequency - [Double] $Last.ActualFrequency
+            If($Base -gt 0 -and $Sum -gt 0) { [PSCustomObject] @{ Base = $Base; Mhz = $Sum / $Base } }
+        }
+    })
+    $Busiest = ($Worked | Measure-Object -Property Base -Maximum).Maximum
+    foreach($Core in $Worked) {
+        If($Core.Base -ge $Busiest / 4 -and $Core.Mhz -gt $Best) { $Best = $Core.Mhz }
+    }
+    return [Int32] $Best
+}
+
 Write-Reply 'READY'
 
 $Quit = $False
@@ -150,7 +174,9 @@ while(-not $Quit) {
                     $Total = Get-CimInstance -ClassName 'Win32_PerfFormattedData_PerfOS_Processor' -Filter "Name='_Total'" -CimSession $Session
                     $Load = [Int32] $Total.PercentProcessorTime
                 } catch { }
-                Write-Reply ('OK ' + $Cpu + ' ' + $Bios + ' ' + $Load)
+                $Mhz = -1
+                try { $Mhz = Get-CpuMhz } catch { }
+                Write-Reply ('OK ' + $Cpu + ' ' + $Bios + ' ' + $Load + ' ' + $Mhz)
             }
             'GPUTEMP' {
                 $Gpu = -1

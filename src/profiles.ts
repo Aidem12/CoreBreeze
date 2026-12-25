@@ -1,6 +1,6 @@
 // Named profiles ("Desktop", "Gaming"...): a performance profile plus fan settings,
 // kept in localStorage.
-import { Mode, PowerMode, TempSettings, clampRpm, powerModes, TEMP_MIN, TEMP_MAX } from './modes'
+import { Mode, PowerMode, TempSettings, clampRpm, clampStart, powerModes, TEMP_MIN, TEMP_MAX } from './modes'
 
 export interface Profile {
     id: string
@@ -24,6 +24,7 @@ function sanitize(raw: any): Profile | null {
     const fan: Mode = ['auto', 'manual', 'temp', 'max'].includes(raw.fan) ? raw.fan : 'auto'
     const power: PowerMode | null = raw.power in powerModes ? raw.power : null
     const t = raw.temp ?? {}
+    const maxTemp = Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(Number(t.maxTemp)) || 80))
     return {
         id: raw.id,
         name: raw.name.slice(0, NAME_MAX),
@@ -31,7 +32,8 @@ function sanitize(raw: any): Profile | null {
         fan,
         manual: { cpuRpm: clampRpm(Number(raw.manual?.cpuRpm)), gpuRpm: clampRpm(Number(raw.manual?.gpuRpm)) },
         temp: {
-            maxTemp: Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(Number(t.maxTemp)) || 80)),
+            startTemp: clampStart(t.startTemp, maxTemp),
+            maxTemp,
             minRpm: clampRpm(Number(t.minRpm)),
             maxRpm: clampRpm(Number(t.maxRpm)),
             useGpuTemp: t.useGpuTemp !== false,
@@ -65,13 +67,49 @@ export function setActiveProfileId(id: string | null) {
     else localStorage.removeItem(ACTIVE_KEY)
 }
 
+// ---------- Learned speeds ----------
+
+/** Speeds the temperature mode found for the load a profile is used with;
+ * null for a fan it has not learned yet. */
+export interface LearnedSpeeds {
+    cpuRpm: number | null
+    gpuRpm: number | null
+}
+
+const LEARNED_KEY = 'learned'
+
+function loadLearned(): Record<string, LearnedSpeeds & { range: string }> {
+    try {
+        return JSON.parse(localStorage.getItem(LEARNED_KEY) ?? '{}') ?? {}
+    } catch {
+        return {}
+    }
+}
+
+/** A speed learned for another range does not apply. */
+const rangeOf = (temp: TempSettings) => `${temp.startTemp}-${temp.maxTemp}`
+
+export function getLearned(id: string, temp: TempSettings): LearnedSpeeds {
+    const saved = loadLearned()[id]
+    const speed = (rpm: unknown) => saved?.range === rangeOf(temp) && typeof rpm === 'number' ? clampRpm(rpm) : null
+    return { cpuRpm: speed(saved?.cpuRpm), gpuRpm: speed(saved?.gpuRpm) }
+}
+
+/** Null forgets what the profile had learned. */
+export function setLearned(id: string, temp: TempSettings, speeds: LearnedSpeeds | null) {
+    const all = loadLearned()
+    if (speeds) all[id] = { ...speeds, range: rangeOf(temp) }
+    else delete all[id]
+    localStorage.setItem(LEARNED_KEY, JSON.stringify(all))
+}
+
 /** One line describing what a profile does, for its tooltip. */
 export function describeProfile(p: Profile) {
     const power = p.power ? powerModes[p.power] : 'current performance profile'
     const fan = {
         auto: 'BIOS fan curve',
         manual: `fans CPU ${p.manual.cpuRpm} / GPU ${p.manual.gpuRpm} RPM`,
-        temp: `fans keep under ${p.temp.maxTemp} °C (${p.temp.minRpm}-${p.temp.maxRpm} RPM)`,
+        temp: `fans hold ${p.temp.startTemp}-${p.temp.maxTemp} °C (${p.temp.minRpm}-${p.temp.maxRpm} RPM)`,
         max: 'fans at full speed',
     }[p.fan]
     return `${power} · ${fan}`

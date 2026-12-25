@@ -47,11 +47,6 @@ button {
   cursor: pointer;
 }
 
-button:disabled {
-  cursor: progress;
-  opacity: 0.6;
-}
-
 svg {
   fill: currentColor;
 }
@@ -76,11 +71,6 @@ svg {
   width: 26px;
   height: 26px;
   color: var(--accent);
-  animation: spin 6s linear infinite;
-}
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
 }
 
 .brand-name {
@@ -101,11 +91,43 @@ svg {
   border-radius: 50rem;
 }
 
-.status {
+.state {
   flex: 1;
-  text-align: center;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.current {
+  display: flex;
+  gap: 1.1rem;
   color: var(--muted);
-  font-size: 0.9rem;
+  white-space: nowrap;
+}
+
+.current b {
+  color: var(--text);
+}
+
+.current .narrow {
+  display: none;
+}
+
+@media (max-width: 1110px) {
+  .current .wide {
+    display: none;
+  }
+
+  .current .narrow {
+    display: inline;
+  }
+}
+
+.status {
+  max-width: 100%;
+  color: var(--faint);
+  font-size: 0.8rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -302,7 +324,6 @@ svg {
   stroke: #34343c;
   stroke-width: 3;
   stroke-linecap: round;
-  transition: stroke 0.4s;
 }
 
 .gauge .tick.on {
@@ -322,8 +343,9 @@ svg {
 
 .ring {
   stroke: var(--accent);
+  /* No animations on what changes every reading: with the glow, redrawing at
+     the screen's refresh rate kept a CPU core busy. */
   filter: drop-shadow(0 0 6px rgba(255, 59, 59, 0.55));
-  transition: stroke-dasharray 0.8s ease;
 }
 
 .gauge-text {
@@ -390,6 +412,10 @@ body:not(.view-temp) .temp-only {
   gap: 0.55rem;
 }
 
+.temp-only {
+  gap: 0.35rem;
+}
+
 .view h3 {
   font-size: 1rem;
   display: flex;
@@ -454,6 +480,12 @@ body:not(.view-temp) .temp-only {
   align-items: center;
   gap: 0.35rem;
   white-space: nowrap;
+}
+
+.temp-fields label {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.15rem;
 }
 
 .check {
@@ -600,6 +632,13 @@ input[type=range]::-webkit-slider-thumb {
   font-size: 1.4rem;
   font-weight: 300;
   color: var(--load);
+  font-variant-numeric: tabular-nums;
+}
+
+.v-ghz {
+  font-size: 1.1rem;
+  font-weight: 300;
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 

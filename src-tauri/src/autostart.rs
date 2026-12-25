@@ -10,7 +10,9 @@ use std::process::{Command, Output};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-const TASK_NAME: &str = "fanControl";
+const TASK_NAME: &str = "CoreBreeze";
+/// The task of this app when it was called fanControl.
+const OLD_TASK_NAME: &str = "fanControl";
 /// Passed by the task so the app starts hidden in the tray.
 pub const MINIMIZED_ARG: &str = "--minimized";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -32,10 +34,37 @@ fn error_text(output: &Output) -> String {
     }
 }
 
-pub fn is_enabled() -> bool {
-    schtasks(&["/Query", "/TN", TASK_NAME])
+fn exists(task: &str) -> bool {
+    schtasks(&["/Query", "/TN", task])
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+fn delete(task: &str) -> Result<(), String> {
+    if !exists(task) {
+        return Ok(());
+    }
+    let output = schtasks(&["/Delete", "/TN", task, "/F"]).map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(error_text(&output))
+    }
+}
+
+pub fn is_enabled() -> bool {
+    exists(TASK_NAME)
+}
+
+/// If fanControl started with Windows, `exe` does from now on instead of it.
+/// True if it changed anything.
+pub fn take_over(exe: &Path) -> Result<bool, String> {
+    if !exists(OLD_TASK_NAME) {
+        return Ok(false);
+    }
+    enable(exe)?;
+    delete(OLD_TASK_NAME)?;
+    Ok(true)
 }
 
 pub fn enable(exe: &Path) -> Result<(), String> {
@@ -46,7 +75,7 @@ pub fn enable(exe: &Path) -> Result<(), String> {
     let xml = task_xml(&exe.display().to_string(), &user);
 
     // schtasks reads task XML as UTF-16
-    let file = std::env::temp_dir().join("fanControl-task.xml");
+    let file = std::env::temp_dir().join("CoreBreeze-task.xml");
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
     std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
@@ -63,15 +92,7 @@ pub fn enable(exe: &Path) -> Result<(), String> {
 }
 
 pub fn disable() -> Result<(), String> {
-    if !is_enabled() {
-        return Ok(());
-    }
-    let output = schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]).map_err(|e| e.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(error_text(&output))
-    }
+    delete(TASK_NAME)
 }
 
 fn escape(text: &str) -> String {
@@ -96,7 +117,7 @@ fn task_xml(exe: &str, user: &str) -> String {
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Starts fanControl in the tray when you sign in to Windows.</Description>
+    <Description>Starts CoreBreeze in the tray when you sign in to Windows.</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>

@@ -1,52 +1,84 @@
-# INSTALLATION
-You can download the latest release for **Windows** in the [release page](https://github.com/Giacomix02/fanControl/releases/)
+# CoreBreeze
 
-## Known issues
-| Problem  | Solution | More infos|
-| -------- | ------- |-------|
-| The application closes as soon as I launch it  | Check if you have installed WebView2   | Full issue [here](https://github.com/Giacomix02/fanControl/issues/1)|
-| How can i use it for linux? | You can't because the app use windows powershell to execute commands | Full issue [here](https://github.com/Giacomix02/fanControl/issues/2) |
- 
+Fan control for HP Victus 16 laptops on Windows, without OMEN Gaming Hub.
 
-# APP OVERVIEW
-![](/img/screen.jpeg)
+It keeps the performance profile and the fan mode you pick, holds the temperature with a steady fan speed instead of sudden jumps, and gives the fans back to the BIOS when the laptop sleeps.
 
-# FEATURES
+![CoreBreeze window](/img/screen.jpeg)
+
+CoreBreeze is a modified version of [fanControl](https://github.com/Giacomix02/fanControl) by Giacomix02. See [Credits](#credits).
+
+## Installation
+
+Download the installer from the [releases page](https://github.com/Aidem12/CoreBreeze/releases/latest) and open it. Windows may warn that the publisher is unknown, because the installer is not signed. The app asks for administrator rights: the HP BIOS only answers to administrators.
+
+**Coming from fanControl 3.x**: quit fanControl, install CoreBreeze and open it. It keeps your profiles and settings and, if fanControl started with Windows, CoreBreeze does it from then on. Then you can uninstall fanControl, but do **not** tick the option to delete the application data: both use the same folder, so that would delete your profiles.
+
+| Problem | Solution |
+| --- | --- |
+| The app closes as soon as it opens | Check that [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) is installed |
+| Opening CoreBreeze shows fanControl | fanControl is still running: quit it from its tray icon |
+| Does it work on Linux? | No, it uses Windows PowerShell to talk to the BIOS |
+
+## Features
+
 **Fan control**
 * **Auto**: the BIOS fan curve controls the fans.
 * **Manual**: each fan (CPU and GPU) gets its own speed, from 1000 to 6000 RPM in steps of 100 RPM. The presets (Quiet, Default, Performance, Extreme) are the profiles of earlier versions; they fill in the sliders and *Apply speeds* sends them.
-* **Temperature**: you set a temperature limit. Up to 20 °C below it the fans run at the lowest speed you chose; from there the speed rises with the temperature, reaching your top speed at the limit, and full speed above it. The CPU fan follows the CPU temperature and the GPU fan the GPU temperature (or both follow the CPU). Speeds rise at once and fall by at most 200 RPM every 2 seconds.
+* **Temperature**: you set a range (where cooling starts and the limit) and the lowest and top speeds. Instead of following a fixed curve, the app finds the speed that holds the temperature inside the range (about two thirds of the way to the limit) and stays there, so the fans do not go up and down with every burst of load: they only slow down when the last minute was cool. Above the limit the speed opens gradually from your top speed to full speed over 8 °C. The CPU fan follows the CPU temperature and the GPU fan the GPU temperature (or both follow the CPU). Each profile remembers the speed it found and starts from it next time. With very heavy loads the fans alone may not be enough to stay under the limit.
 * **Max fan** switch: the BIOS max fan speed.
 
-**Performance profile**: the HP thermal profile, as in Omen Gaming Hub: Eco (quiet, low power), Balanced (HP default) and Performance (higher power limits). It sets the power limits of the CPU and GPU, and the BIOS fan curve that **Auto** uses. Manual and Temperature override that fan curve, while the power limits still apply: for example, Performance + Temperature gives full power and keeps the chips under your limit.
+**Performance profile**: the HP thermal profile, as in Omen Gaming Hub: Eco (quiet, low power), Balanced (HP default) and Performance (higher power limits). It sets the power limits of the CPU and GPU, and the BIOS fan curve that **Auto** uses. Manual and Temperature override that fan curve and stay in use when you change the performance profile, while the power limits still apply: for example, Performance + Temperature gives full power and keeps the chips under your limit.
 
 **Default profile** (blue): always there and always first. While it is selected, every change is saved in it by itself, with no need to press *Update*. It is used when no other profile is picked, and *Reset startup setting* puts it back to Auto.
 
+**What is on**: the line at the top of the window always says the performance profile and the fan mode in use (with its speeds or range). It comes from the part of the app that talks to the BIOS, not from the last click. The smaller line below it shows the last event.
+
 **My profiles**: save the current performance profile and fan settings under a name ("Desktop", "Gaming"...) and switch between them with one click. The selected profile stays selected while you change things: it shows a dot (•) when the settings on screen differ from what it saved. *Update* saves into it what is on screen (performance profile, fan mode, the Manual speeds and the Temperature settings, applied or not). Without *Update*, the profile keeps what it had: picking it again, or restarting the app, loads the saved settings.
 
-**Tray icon**: minimizing the window hides it in the notification area. Hover the icon to see the selected profile and what it runs; click it to open the window again. Right-click for *Open fanControl* and *Quit* (Quit gives the fans back to the BIOS).
+**Sleep**: when the laptop goes to sleep, the BIOS gets the fans, because Windows pauses the app. A few seconds after waking up, the app applies the performance profile and the fan mode again.
 
-**Start with Windows**: the switch at the top adds a scheduled task that opens fanControl hidden in the tray when you sign in, with administrator rights and no UAC prompt (it also runs on battery). Opening fanControl again while it runs just shows the window that is already open.
+**Tray icon**: minimizing the window hides it in the notification area. Hover the icon to see the selected profile and what it runs; click it to open the window again. Right-click for *Open CoreBreeze* and *Quit* (Quit gives the fans back to the BIOS).
 
-**Monitoring**: each gauge shows a fan's speed and its chip's temperature; the charts show temperature and load for the last 3 minutes. The CPU temperature is the hottest ACPI thermal zone (it updates about every 10 seconds); GPU temperature and load come from `nvidia-smi`. The log at the bottom shows every command sent to the BIOS and its answer.
+**Start with Windows**: the switch at the top adds a scheduled task that opens CoreBreeze hidden in the tray when you sign in, with administrator rights and no UAC prompt (it also runs on battery). Opening CoreBreeze again while it runs just shows the window that is already open.
 
-The BIOS drops a fixed speed after 2 minutes, so the app sends it again every 60 seconds. Auto, and closing the app, hand the fans back to the BIOS (fan level 0, as the Linux `hp-wmi` driver does). A fan level of 0 does not stop the fans, so the app never sends speeds under 1000 RPM.
+**Monitoring**: each gauge shows a fan's speed and its chip's temperature; the charts show temperature and load for the last 3 minutes. The CPU temperature is the hottest ACPI thermal zone (it updates about every 16 seconds); GPU temperature and load come from `nvidia-smi`. The GHz are the speed of the fastest CPU core in use, turbo included, over the last seconds. The log at the bottom shows every command sent to the BIOS and its answer. A copy goes to a file (*Log file* shows it in its folder) with a reading of temperatures, load and fan speeds every 10 seconds, and every 2 seconds during the 2 minutes after waking up. It keeps up to about 4 MB, stays on your computer and is not sent anywhere.
+
+The BIOS drops a fixed speed after 2 minutes, so the app sends it again every 60 seconds. Auto, and closing the app, hand the fans back to the BIOS (fan level 0, as the Linux `hp-wmi` driver does) and then apply the performance profile picked in the app again, so its own fan curve takes over. A fan level of 0 does not stop the fans, so the app never sends speeds under 1000 RPM.
 
 The fan and power commands are the ones the Linux `hp-wmi` driver uses for the Victus 16-d and 16-e (boards 88EE, 88F8, 8A25, 8A26). The app asks for administrator rights once at launch, because the HP BIOS WMI interface only answers to administrators.
 
-# COMPATIBILITY
+## Compatibility
 
-I cannot guarantee compatibility for all victus laptop
+Developed and used on an HP Victus 16-d1xxx (board 8A26, i7-12700H). The commands are the ones for the Victus 16-d and 16-e; other models are not guaranteed to work. There are [reports from other users](https://github.com/GeographicCone/OmenHwCtl/issues/1) about the BIOS interface.
 
-# Tested pc:
-* Hp Victus 16 (It's my pc)
-* [Other user reports](https://github.com/GeographicCone/OmenHwCtl/issues/1)
+Changing how a laptop cools itself is at your own risk. The app comes with no warranty.
 
-# Credits for BIOS interface
-This program is based by https://github.com/GeographicCone/OmenHwCtl repository
+## Build from source
 
-This repository provides a direct "link" to bios via powershell commands
+You need [Node.js](https://nodejs.org/), [Rust](https://www.rust-lang.org/tools/install) and the [Tauri v1 prerequisites](https://v1.tauri.app/v1/guides/getting-started/prerequisites) for Windows.
 
-# OmenHwCtl Version
+```
+npm install
+npm run tauri build
+```
 
-Version: 2023-08-22
+The installers are left in `src-tauri/target/release/bundle`. For development, run `npm run tauri dev` from a terminal opened as administrator. The tests of the fan algorithm and the log run with `cargo test` inside `src-tauri`, also as administrator.
+
+## Credits
+
+* **[fanControl](https://github.com/Giacomix02/fanControl)** by Giacomix02 (GPL-3.0): the original app this one is built on. Its history is kept in this repository.
+* **[OmenHwCtl](https://github.com/GeographicCone/OmenHwCtl)** by GeographicCone: the PowerShell interface to the HP BIOS. Version 2023-08-22 is included in `src-tauri/omen-hub-but-better`, and `FanService.ps1` makes its BIOS calls the same way.
+* **[hp-wmi](https://github.com/torvalds/linux/blob/master/drivers/platform/x86/hp/hp-wmi.c)**, the Linux driver: the fan and performance profile codes for the Victus 16.
+* **[CoreSense](https://github.com/Aidem12/CoreSense)** by Aidem12: the slow, steady control that the Temperature mode is based on.
+* **[Tauri](https://tauri.app/)** and **[Dexie](https://dexie.org/)**.
+
+### What changed since fanControl 2.2
+
+Modified by Aidem12 in December 2026: a speed for each fan in RPM, the Temperature mode, performance profiles, saved profiles, tray icon, start with Windows, monitoring, sleep handling, log file and a new interface. The [releases](https://github.com/Aidem12/CoreBreeze/releases) and the commit history have the details.
+
+## License
+
+[GPL-3.0](LICENSE), like the original fanControl. OmenHwCtl belongs to its author.
+
+This project is not affiliated with or endorsed by HP. HP, OMEN and Victus are trademarks of HP Inc.

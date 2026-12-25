@@ -16,7 +16,11 @@ use serde::Serialize;
 
 mod autostart;
 mod control;
+mod log;
+mod sleep;
 use control::*;
+use log::Log;
+use sleep::SleepEvent;
 use tauri::{
     AppHandle, CustomMenuItem, Manager, SystemTray, SystemTrayEvent, SystemTrayMenu,
     SystemTrayMenuItem, WindowEvent,
@@ -27,7 +31,19 @@ use tauri::{
 const REAPPLY_EVERY: Duration = Duration::from_secs(60);
 /// How often temperatures are read and the temperature mode adjusts the fans.
 const CONTROL_EVERY: Duration = Duration::from_secs(2);
-
+/// A longer gap than this between two steps means Windows paused the app.
+const PAUSE_GAP: Duration = Duration::from_secs(15);
+/// After waking up the BIOS keeps the fans this long, until the sensors settle.
+const WAKE_DELAY: Duration = Duration::from_secs(5);
+/// Failed attempts to take the fans back before errors are shown as usual.
+const WAKE_TRIES: u32 = 5;
+/// Steps still running after a sleep warning before the sleep counts as cancelled.
+const SLEEP_CANCELLED_STEPS: u32 = 30;
+/// How often a reading goes to the log file.
+const RECORD_EVERY: Duration = Duration::from_secs(10);
+/// After waking up every step is recorded for this long: it is when the fans
+/// may race.
+const RECORD_ALL: Duration = Duration::from_secs(120);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -67,25 +83,47 @@ impl WaitOrKill for Child {
 /// Lines from the helper that carry a reply start with this marker; anything
 /// else (start-up notices, warnings) is only logged.
 const REPLY_MARKER: &str = "@@ ";
-/// Oldest log lines are dropped past this many.
-const LOG_LIMIT: usize = 300;
+
+/// The temperature mode and the control of each fan.
+struct TempMode {
+    settings: TempSettings,
+    cpu: FanControl,
+    gpu: FanControl,
+}
+
+/// Whether the app drives the fans or leaves them to the BIOS around a sleep.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Sleep {
+    #[default]
+    Awake,
+    /// Windows is about to pause the app, or has. Counts the steps run since.
+    Asleep { steps: u32 },
+    /// Back from sleep: takes the fans again at `at`.
+    Waking { at: Instant, tries: u32 },
+}
 
 #[derive(Default)]
 struct Inner {
     helper: Option<Helper>,
-    /// Manual levels (CPU, GPU) to keep applied, if manual mode is on.
+    /// Levels (CPU, GPU) to keep applied in the manual and temperature modes.
     target: Option<(u8, u8)>,
+    /// When the levels or the max switch were last sent; None sends them again
+    /// at the next step.
     last_applied: Option<Instant>,
     /// Set while the temperature mode drives the fans.
-    temp_mode: Option<TempSettings>,
-    /// Speeds the temperature mode is holding right now (CPU, GPU) [RPM].
-    temp_rpm: Option<(u32, u32)>,
+    temp_mode: Option<TempMode>,
+    /// The max fan switch was turned on from the app.
+    max_on: bool,
+    sleep: Sleep,
     temps: Temps,
     /// Last power mode set from the app ("eco", "balanced", "performance").
     /// The BIOS keeps it in an EC register the app cannot read.
     power: Option<String>,
-    /// Events not yet shown in the window's log.
-    log: Vec<String>,
+    log: Log,
+    /// When the last reading went to the log file.
+    recorded: Option<Instant>,
+    /// When the laptop last woke up.
+    woke: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -99,6 +137,8 @@ struct Temps {
     bios: Option<i32>,
     /// CPU load [%], all cores.
     cpu_load: Option<i32>,
+    /// Speed of the fastest CPU core in use [MHz].
+    cpu_mhz: Option<i32>,
     /// NVIDIA GPU load [%].
     gpu_load: Option<i32>,
 }
@@ -110,13 +150,7 @@ struct FanState {
 
 impl Inner {
     fn log(&mut self, line: impl Into<String>) {
-        let line = line.into();
-        eprintln!("{line}");
         self.log.push(line);
-        if self.log.len() > LOG_LIMIT {
-            let extra = self.log.len() - LOG_LIMIT;
-            self.log.drain(..extra);
-        }
     }
 
     fn spawn_helper(&mut self, script: &PathBuf) -> Result<Helper, String> {
@@ -192,18 +226,56 @@ impl Inner {
         result
     }
 
-    fn apply_target(&mut self, script: &PathBuf) -> Result<(), String> {
-        if let Some((cpu, gpu)) = self.target {
+    /// Sends what the app holds: the max switch or the fan levels. In Auto
+    /// there is nothing to send.
+    fn apply_held(&mut self, script: &PathBuf) -> Result<(), String> {
+        self.last_applied = None;
+        if self.max_on {
+            self.request(script, "MAX 1")?;
+        } else if let Some((cpu, gpu)) = self.target {
             self.request(script, &format!("SET {cpu} {gpu}"))?;
-            self.last_applied = Some(Instant::now());
+        }
+        self.last_applied = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Whether the app is driving the fans instead of the BIOS.
+    fn holds_fans(&self) -> bool {
+        self.max_on || self.target.is_some()
+    }
+
+    /// Sends the performance profile chosen in the app, if any.
+    fn apply_power(&mut self, script: &PathBuf) -> Result<(), String> {
+        if let Some(code) = self.power.as_deref().and_then(power_code) {
+            self.request(script, &format!("POWER {code}"))?;
         }
         Ok(())
+    }
+
+    /// Hands the fans to the BIOS: drops the fixed speed, then applies the
+    /// performance profile again so its own fan curve is the one in charge.
+    fn use_bios_curve(&mut self, script: &PathBuf) -> Result<(), String> {
+        self.request(script, "AUTO")?;
+        self.apply_power(script)
+    }
+
+    /// Current speed of the fans (CPU, GPU) [RPM] and the BIOS max switch.
+    fn read_fans(&mut self, script: &PathBuf) -> Result<(u32, u32, bool), String> {
+        let reply = self.request(script, "GET")?;
+        let values: Vec<u32> = reply
+            .split_whitespace()
+            .map(|v| v.parse().map_err(|_| format!("Unexpected reply: {reply}")))
+            .collect::<Result<_, _>>()?;
+        match values[..] {
+            [cpu, gpu, max, ..] => Ok((cpu * RPM_PER_LEVEL, gpu * RPM_PER_LEVEL, max == 1)),
+            _ => Err(format!("Unexpected reply: {reply}")),
+        }
     }
 }
 
 impl Helper {
     /// Reads lines until one carries the reply marker. Other lines are logged.
-    fn read_reply(&mut self, log: &mut Vec<String>) -> Result<String, String> {
+    fn read_reply(&mut self, log: &mut Log) -> Result<String, String> {
         loop {
             // Read raw bytes: text in an unexpected encoding must still show
             // up instead of breaking the connection.
@@ -236,7 +308,7 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 impl Inner {
     fn mode_name(&self, max_fan: bool) -> &'static str {
-        if max_fan {
+        if max_fan || self.max_on {
             "max"
         } else if self.temp_mode.is_some() {
             "temp"
@@ -254,11 +326,13 @@ impl Inner {
                 self.temps.cpu = values.first().copied().flatten();
                 self.temps.bios = values.get(1).copied().flatten();
                 self.temps.cpu_load = parse_loads(&reply).get(2).copied().flatten();
+                self.temps.cpu_mhz = parse_mhz(&reply);
             }
             Err(_) => {
                 self.temps.cpu = None;
                 self.temps.bios = None;
                 self.temps.cpu_load = None;
+                self.temps.cpu_mhz = None;
             }
         }
         // Always read, so the window can show it next to the GPU fan.
@@ -274,34 +348,31 @@ impl Inner {
         }
     }
 
-    /// One step of the temperature mode.
-    fn control_step(&mut self, script: &PathBuf) {
-        let Some(settings) = self.temp_mode else { return };
+    /// One step of the temperature mode, `dt` after the previous one.
+    fn control_step(&mut self, script: &PathBuf, dt: Duration) {
         let cpu_temp = self.temps.cpu.or(self.temps.bios);
-        let gpu_temp = if settings.use_gpu_temp {
-            self.temps.gpu.or(cpu_temp)
-        } else {
-            cpu_temp
-        };
-
-        let previous = self.temp_rpm;
-        let cpu_rpm = smooth(previous.map(|p| p.0), curve_rpm(cpu_temp, &settings));
-        let gpu_rpm = smooth(previous.map(|p| p.1), curve_rpm(gpu_temp, &settings));
-        let levels = (rpm_to_level(cpu_rpm), rpm_to_level(gpu_rpm));
-        self.temp_rpm = Some((cpu_rpm, gpu_rpm));
+        let gpu_temp = self.temps.gpu.or(cpu_temp);
+        let Some(mode) = self.temp_mode.as_mut() else { return };
+        let settings = mode.settings;
+        let gpu_temp = if settings.use_gpu_temp { gpu_temp } else { cpu_temp };
+        let levels = (
+            rpm_to_level(mode.cpu.step(cpu_temp, &settings, dt.as_secs_f64())),
+            rpm_to_level(mode.gpu.step(gpu_temp, &settings, dt.as_secs_f64())),
+        );
 
         if self.target != Some(levels) {
             let show = |t: Option<i32>| t.map_or("?".to_string(), |t| format!("{t} °C"));
             self.log(format!(
-                "Temp mode: CPU {} → {} RPM · GPU {} → {} RPM (limit {} °C)",
+                "Temp mode: CPU {} → {} RPM · GPU {} → {} RPM (holding {:.0} °C, limit {} °C)",
                 show(cpu_temp),
                 levels.0 as u32 * RPM_PER_LEVEL,
                 show(gpu_temp),
                 levels.1 as u32 * RPM_PER_LEVEL,
+                settings.aim(),
                 settings.max_temp
             ));
             self.target = Some(levels);
-            let _ = self.apply_target(script);
+            let _ = self.apply_held(script);
         }
     }
 
@@ -309,7 +380,119 @@ impl Inner {
     fn release(&mut self) {
         self.target = None;
         self.temp_mode = None;
-        self.temp_rpm = None;
+        self.max_on = false;
+    }
+
+    /// One turn of the background loop, `gap` after the previous one.
+    fn step(&mut self, script: &PathBuf, gap: Duration) {
+        if gap >= PAUSE_GAP && !matches!(self.sleep, Sleep::Waking { .. }) {
+            self.wake(&format!("Paused by Windows for {} s", gap.as_secs()));
+        }
+        match self.sleep {
+            Sleep::Awake => {}
+            Sleep::Asleep { steps } if steps >= SLEEP_CANCELLED_STEPS => {
+                return self.wake("Windows did not go to sleep");
+            }
+            Sleep::Asleep { steps } => {
+                self.sleep = Sleep::Asleep { steps: steps + 1 };
+                return;
+            }
+            Sleep::Waking { at, tries } => {
+                if Instant::now() >= at {
+                    self.sleep = match self.take_back(script) {
+                        Err(_) if tries < WAKE_TRIES => {
+                            Sleep::Waking { at: Instant::now() + WAKE_DELAY, tries: tries + 1 }
+                        }
+                        _ => Sleep::Awake,
+                    };
+                } else {
+                    self.record_reading(script); // what the BIOS does meanwhile
+                }
+                return;
+            }
+        }
+
+        self.read_temps(script);
+        self.control_step(script, gap);
+        let due = self.last_applied.map_or(true, |t| t.elapsed() >= REAPPLY_EVERY);
+        if self.holds_fans() && due {
+            self.log("Sending the fan speed again so the BIOS keeps it");
+            let _ = self.apply_held(script);
+        }
+        let every = match self.woke {
+            Some(woke) if woke.elapsed() < RECORD_ALL => Duration::ZERO,
+            _ => RECORD_EVERY,
+        };
+        if self.recorded.map_or(true, |t| t.elapsed() >= every) {
+            self.record_reading(script);
+        }
+    }
+
+    /// One line in the log file with what the sensors, the fans and the app
+    /// are doing, to look into a sleep or tune the temperature mode later.
+    fn record_reading(&mut self, script: &PathBuf) {
+        self.recorded = Some(Instant::now());
+        let Ok((cpu_rpm, gpu_rpm, max_fan)) = self.read_fans(script) else { return };
+        let show = |value: Option<i32>| value.map_or("?".to_string(), |v| v.to_string());
+        let t = self.temps;
+        let mode = match self.sleep {
+            Sleep::Awake => self.mode_name(max_fan),
+            _ => "waking",
+        };
+        let target = self.target.map_or("-".to_string(), |(cpu, gpu)| {
+            format!("{}/{} RPM", cpu as u32 * RPM_PER_LEVEL, gpu as u32 * RPM_PER_LEVEL)
+        });
+        let line = format!(
+            "READ cpu {} °C {} % {} MHz {cpu_rpm} RPM | gpu {} °C {} % {gpu_rpm} RPM | bios {} °C | {mode} target {target}",
+            show(t.cpu), show(t.cpu_load), show(t.cpu_mhz), show(t.gpu), show(t.gpu_load), show(t.bios)
+        );
+        self.log.record(&line);
+    }
+
+    /// Windows is about to pause the app: the BIOS gets the fans, because a
+    /// paused app cannot react to the temperature. The mode is kept for later.
+    fn fall_asleep(&mut self, script: &PathBuf) {
+        if matches!(self.sleep, Sleep::Asleep { .. }) {
+            return;
+        }
+        self.sleep = Sleep::Asleep { steps: 0 };
+        self.log("Going to sleep: the BIOS controls the fans");
+        if self.holds_fans() {
+            let _ = self.use_bios_curve(script);
+        }
+    }
+
+    fn wake(&mut self, reason: &str) {
+        self.log(format!("{reason}: taking the fans back in {} s", WAKE_DELAY.as_secs()));
+        self.sleep = Sleep::Waking { at: Instant::now() + WAKE_DELAY, tries: 0 };
+        self.woke = Some(Instant::now());
+        self.temps = Temps::default(); // from before the sleep
+    }
+
+    /// After a sleep: the performance profile and the fan mode, as they were.
+    /// The temperature mode starts from the speed the fans have now, with new
+    /// readings and the speed it had learned.
+    fn take_back(&mut self, script: &PathBuf) -> Result<(), String> {
+        self.apply_power(script)?;
+        if self.temp_mode.is_some() {
+            let (cpu, gpu, _) = self.read_fans(script)?;
+            if let Some(mode) = self.temp_mode.as_mut() {
+                mode.cpu = FanControl::new(cpu, mode.cpu.learned());
+                mode.gpu = FanControl::new(gpu, mode.gpu.learned());
+            }
+            self.target = None; // the next step sends the speed
+        } else {
+            self.apply_held(script)?;
+        }
+        self.log(format!("Awake: back to {}", self.mode_name(false)));
+        Ok(())
+    }
+
+    /// A click means the user is here, even if Windows never said it woke up.
+    fn user_is_here(&mut self) {
+        if matches!(self.sleep, Sleep::Asleep { .. }) {
+            self.wake("In use again");
+        }
     }
 }
 
@@ -323,32 +506,37 @@ struct FanStatus {
     mode: &'static str,
     target_cpu_rpm: Option<u32>,
     target_gpu_rpm: Option<u32>,
+    /// Start and limit of the temperature mode in use [°C].
+    temp_range: Option<(i32, i32)>,
     temps: Temps,
     power: Option<String>,
+    /// Speeds the temperature mode found for the load in use, to start from
+    /// them next time.
+    learned_cpu_rpm: Option<u32>,
+    learned_gpu_rpm: Option<u32>,
 }
 
+/// None around a sleep, while the BIOS has the fans.
 #[tauri::command]
-async fn get_status(state: tauri::State<'_, FanState>) -> Result<FanStatus, String> {
+async fn get_status(state: tauri::State<'_, FanState>) -> Result<Option<FanStatus>, String> {
     let mut inner = state.inner.lock().unwrap();
-    let reply = inner.request(&state.script, "GET")?;
-    let values: Vec<u32> = reply
-        .split_whitespace()
-        .map(|v| v.parse().map_err(|_| format!("Unexpected reply: {reply}")))
-        .collect::<Result<_, _>>()?;
-    if values.len() < 3 {
-        return Err(format!("Unexpected reply: {reply}"));
+    if inner.sleep != Sleep::Awake {
+        return Ok(None);
     }
-    let max_fan = values[2] == 1;
-    Ok(FanStatus {
-        cpu_rpm: values[0] * RPM_PER_LEVEL,
-        gpu_rpm: values[1] * RPM_PER_LEVEL,
+    let (cpu_rpm, gpu_rpm, max_fan) = inner.read_fans(&state.script)?;
+    Ok(Some(FanStatus {
+        cpu_rpm,
+        gpu_rpm,
         max_fan,
         mode: inner.mode_name(max_fan),
         target_cpu_rpm: inner.target.map(|(c, _)| c as u32 * RPM_PER_LEVEL),
         target_gpu_rpm: inner.target.map(|(_, g)| g as u32 * RPM_PER_LEVEL),
+        temp_range: inner.temp_mode.as_ref().map(|m| (m.settings.start_temp, m.settings.max_temp)),
         temps: inner.temps,
         power: inner.power.clone(),
-    })
+        learned_cpu_rpm: inner.temp_mode.as_ref().and_then(|m| m.cpu.learned()),
+        learned_gpu_rpm: inner.temp_mode.as_ref().and_then(|m| m.gpu.learned()),
+    }))
 }
 
 /// Sets each fan to its own speed and keeps it there until another mode is chosen.
@@ -359,47 +547,64 @@ async fn set_fan_speeds(
     gpu_rpm: u32,
 ) -> Result<(), String> {
     let mut inner = state.inner.lock().unwrap();
+    inner.user_is_here();
     // The max switch overrides manual levels, so turn it off first.
     inner.request(&state.script, "MAX 0")?;
     inner.release();
     inner.target = Some((rpm_to_level(cpu_rpm), rpm_to_level(gpu_rpm)));
-    let result = inner.apply_target(&state.script);
+    let result = inner.apply_held(&state.script);
     if result.is_err() {
         inner.target = None;
     }
     result
 }
 
-/// Keeps each fan's temperature under `max_temp` [°C], between `min_rpm`
-/// and `max_rpm` (and full speed above the limit).
+/// Holds each fan's temperature between `start_temp` and `max_temp` [°C] with
+/// speeds from `min_rpm` to `max_rpm`, opening gradually to full speed above.
 #[tauri::command]
 async fn set_temp_mode(
     state: tauri::State<'_, FanState>,
+    start_temp: i32,
     max_temp: i32,
     min_rpm: u32,
     max_rpm: u32,
     use_gpu_temp: bool,
+    learned_cpu_rpm: Option<u32>,
+    learned_gpu_rpm: Option<u32>,
 ) -> Result<(), String> {
     if !(50..=95).contains(&max_temp) {
         return Err("The temperature limit must be between 50 and 95 °C".into());
+    }
+    if !(START_MIN..=max_temp - RANGE_MIN).contains(&start_temp) {
+        return Err(format!(
+            "The start must be from {START_MIN} °C to {RANGE_MIN} °C below the limit"
+        ));
     }
     let max_rpm = max_rpm.min(MAX_LEVEL * RPM_PER_LEVEL);
     if min_rpm > max_rpm {
         return Err("The minimum speed must not be above the top speed".into());
     }
     let mut inner = state.inner.lock().unwrap();
+    inner.user_is_here();
+    // From the speed the fans have now, so the change is not heard
+    let (cpu_rpm, gpu_rpm, _) = inner.read_fans(&state.script)?;
     inner.request(&state.script, "MAX 0")?;
     inner.release();
-    inner.temp_mode = Some(TempSettings { max_temp, min_rpm, max_rpm, use_gpu_temp });
+    let settings = TempSettings { start_temp, max_temp, min_rpm, max_rpm, use_gpu_temp };
+    inner.temp_mode = Some(TempMode {
+        settings,
+        cpu: FanControl::new(cpu_rpm, learned_cpu_rpm),
+        gpu: FanControl::new(gpu_rpm, learned_gpu_rpm),
+    });
     inner.log(format!(
-        "Temp mode on: limit {max_temp} °C, {min_rpm}-{max_rpm} RPM, ramp from {} °C, GPU fan follows {}",
-        max_temp - RAMP_DEGREES,
+        "Temp mode on: {start_temp}-{max_temp} °C, {min_rpm}-{max_rpm} RPM, holding {:.0} °C, GPU fan follows {}",
+        settings.aim(),
         if use_gpu_temp { "the GPU temperature" } else { "the CPU temperature" }
     ));
     inner.read_temps(&state.script);
-    inner.control_step(&state.script);
+    inner.control_step(&state.script, CONTROL_EVERY);
     if inner.temps.cpu.is_none() && inner.temps.bios.is_none() {
-        inner.log("Warning: no CPU temperature reading, fans held at the top speed");
+        inner.log("Warning: no CPU temperature reading, the fans will rise to the top speed");
     }
     Ok(())
 }
@@ -408,56 +613,95 @@ async fn set_temp_mode(
 #[tauri::command]
 async fn set_auto(state: tauri::State<'_, FanState>) -> Result<(), String> {
     let mut inner = state.inner.lock().unwrap();
+    inner.user_is_here();
     inner.release();
-    inner.request(&state.script, "AUTO").map(|_| ())
+    inner.use_bios_curve(&state.script)
 }
 
-/// HP thermal profile: "eco", "balanced" or "performance".
+/// HP thermal profile: "eco", "balanced" or "performance". The fan mode in use
+/// stays: the BIOS may drop the held speed when the profile changes, so it is
+/// sent again now and at the next step.
 #[tauri::command]
 async fn set_power_mode(state: tauri::State<'_, FanState>, mode: String) -> Result<(), String> {
     let code = power_code(&mode).ok_or_else(|| format!("Unknown power mode: {mode}"))?;
     let mut inner = state.inner.lock().unwrap();
+    inner.user_is_here();
     inner.request(&state.script, &format!("POWER {code}"))?;
     inner.power = Some(mode);
+    if inner.holds_fans() {
+        let _ = inner.apply_held(&state.script);
+        inner.last_applied = None;
+    }
     Ok(())
 }
 
 #[tauri::command]
 async fn set_max_fan(state: tauri::State<'_, FanState>, on: bool) -> Result<(), String> {
     let mut inner = state.inner.lock().unwrap();
+    inner.user_is_here();
     inner.release();
-    // Turning max off goes back to the BIOS curve.
-    inner
-        .request(&state.script, if on { "MAX 1" } else { "AUTO" })
-        .map(|_| ())
+    if !on {
+        // Turning max off goes back to the BIOS curve
+        return inner.use_bios_curve(&state.script);
+    }
+    inner.max_on = true;
+    let result = inner.apply_held(&state.script);
+    inner.max_on = result.is_ok();
+    result
 }
 
 /// Returns the events logged since the last call.
 #[tauri::command]
 async fn take_log(state: tauri::State<'_, FanState>) -> Result<Vec<String>, String> {
     let mut inner = state.inner.lock().unwrap();
-    Ok(std::mem::take(&mut inner.log))
+    Ok(inner.log.take())
+}
+
+/// Shows the log file in its folder.
+#[tauri::command]
+fn show_log_file(state: tauri::State<'_, FanState>) -> Result<(), String> {
+    let inner = state.inner.lock().unwrap();
+    let path = inner.log.path().ok_or("There is no log file")?;
+    let mut command = Command::new("explorer.exe");
+    #[cfg(windows)]
+    command.raw_arg(format!("/select,\"{}\"", path.display()));
+    command.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Reads temperatures, runs the temperature mode, and re-sends held levels
 /// before the BIOS countdown hands control back.
 fn start_controller(script: PathBuf, inner: Arc<Mutex<Inner>>) {
-    thread::spawn(move || loop {
-        thread::sleep(CONTROL_EVERY);
-        let mut inner = inner.lock().unwrap();
-        inner.read_temps(&script);
-        inner.control_step(&script);
-        let due = inner
-            .last_applied
-            .map_or(true, |t| t.elapsed() >= REAPPLY_EVERY);
-        if inner.target.is_some() && due {
-            inner.log("Re-applying fan levels (BIOS countdown)");
-            let _ = inner.apply_target(&script);
+    thread::spawn(move || {
+        let mut last = Instant::now();
+        loop {
+            thread::sleep(CONTROL_EVERY);
+            let mut inner = inner.lock().unwrap();
+            // Instant keeps counting while the laptop sleeps
+            let gap = last.elapsed();
+            last = Instant::now();
+            inner.step(&script, gap);
         }
     });
 }
 
-/// A second copy of the app asks the running one to show its window here.
+/// Hands the fans to the BIOS before a sleep and takes them back afterwards.
+fn watch_sleep(script: PathBuf, inner: Arc<Mutex<Inner>>) {
+    let state = inner.clone();
+    let result = sleep::watch(move |event| {
+        let mut inner = state.lock().unwrap();
+        match event {
+            SleepEvent::Suspend => inner.fall_asleep(&script),
+            SleepEvent::Resume => inner.wake("Awake"),
+        }
+    });
+    if let Err(e) = result {
+        inner.lock().unwrap().log(format!("✗ No sleep warnings from Windows: {e}"));
+    }
+}
+
+/// A second copy of the app asks the running one to show its window here. The
+/// port and the words are still those of fanControl, the old name, so the two
+/// never drive the fans at the same time.
 const INSTANCE_PORT: u16 = 47913;
 const INSTANCE_HELLO: &[u8] = b"fanControl:show";
 const INSTANCE_REPLY: &[u8] = b"fanControl:ok";
@@ -542,19 +786,20 @@ fn show_window(app: &AppHandle) {
 fn release_fans(app: &AppHandle) {
     let state = app.state::<FanState>();
     let mut inner = state.inner.lock().unwrap();
-    if inner.target.is_some() {
-        let _ = inner.request(&state.script, "AUTO");
+    if inner.holds_fans() {
+        let _ = inner.use_bios_curve(&state.script);
     }
     inner.release();
     inner.helper = None;
+    inner.log.record("Closed");
 }
 
 fn tray() -> SystemTray {
     let menu = SystemTrayMenu::new()
-        .add_item(CustomMenuItem::new("open", "Open fanControl"))
+        .add_item(CustomMenuItem::new("open", "Open CoreBreeze"))
         .add_native_item(SystemTrayMenuItem::Separator)
         .add_item(CustomMenuItem::new("quit", "Quit"));
-    SystemTray::new().with_tooltip("fanControl").with_menu(menu)
+    SystemTray::new().with_tooltip("CoreBreeze").with_menu(menu)
 }
 
 fn main() {
@@ -605,19 +850,38 @@ fn main() {
             let bundled = app
                 .path_resolver()
                 .resolve_resource("omen-hub-but-better/FanService.ps1");
-            let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("omen-hub-but-better")
-                .join("FanService.ps1");
-            let script = bundled
-                .clone()
-                .filter(|p| p.exists())
-                .or_else(|| source.exists().then_some(source))
-                .ok_or_else(|| format!("FanService.ps1 not found (looked in {bundled:?})"))?;
+            let found = bundled.clone().filter(|p| p.exists());
+            #[cfg(debug_assertions)]
+            let found = found.or_else(|| {
+                let source = concat!(env!("CARGO_MANIFEST_DIR"), "/omen-hub-but-better/FanService.ps1");
+                Some(PathBuf::from(source)).filter(|p| p.exists())
+            });
+            let script =
+                found.ok_or_else(|| format!("FanService.ps1 not found (looked in {bundled:?})"))?;
             let script = strip_verbatim_prefix(script);
             let mut inner = Inner::default();
+            let folder = app.path_resolver().app_log_dir().ok_or("No folder for the log")?;
+            match inner.log.open(&folder) {
+                Ok(()) => {
+                    inner.log.record(concat!("CoreBreeze ", env!("CARGO_PKG_VERSION"), " started"));
+                    inner.log(format!("Log file: {}", folder.join("CoreBreeze.log").display()));
+                }
+                Err(e) => inner.log(format!("✗ No log file in {}: {e}", folder.display())),
+            }
             inner.log(format!("Using {}", script.display()));
+            if !cfg!(debug_assertions) {
+                let moved = std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|exe| autostart::take_over(&strip_verbatim_prefix(exe)));
+                match moved {
+                    Ok(true) => inner.log("Start with Windows: now opens CoreBreeze instead of fanControl"),
+                    Ok(false) => {}
+                    Err(e) => inner.log(format!("✗ Start with Windows is still fanControl's: {e}")),
+                }
+            }
             let inner = Arc::new(Mutex::new(inner));
             start_controller(script.clone(), inner.clone());
+            watch_sleep(script.clone(), inner.clone());
             app.manage(FanState { script, inner });
             Ok(())
         })
@@ -629,6 +893,7 @@ fn main() {
             set_power_mode,
             set_max_fan,
             take_log,
+            show_log_file,
             set_tray_tooltip,
             get_autostart,
             set_autostart

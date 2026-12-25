@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="stylesheet" href="/src/styles.css" />
-    <title>fanControl</title>
+    <title>CoreBreeze</title>
     <script type="module" src="/src/main.ts" defer></script>
   </head>
 
@@ -13,11 +13,18 @@
         <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
           <path d="M12 10.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Zm.9-8.1c4.2.4 5 3.9 2.7 6.4l-1.6 1.6a3 3 0 0 0-1.1-.9l.6-2.7c.3-1.5-.4-2.6-1.6-3.3.2-.6.5-.9 1-1.1Zm9 10.8c-.4 4.2-3.9 5-6.4 2.7l-1.6-1.6c.4-.3.7-.7.9-1.1l2.7.6c1.5.3 2.6-.4 3.3-1.6.6.2.9.5 1.1 1Zm-10.8 9c-4.2-.4-5-3.9-2.7-6.4l1.6-1.6c.3.4.7.7 1.1.9l-.6 2.7c-.3 1.5.4 2.6 1.6 3.3-.2.6-.5.9-1 1.1Zm-9-10.8c.4-4.2 3.9-5 6.4-2.7l1.6 1.6c-.4.3-.7.7-.9 1.1l-2.7-.6c-1.5-.3-2.6.4-3.3 1.6-.6-.2-.9-.5-1.1-1Z"/>
         </svg>
-        <span class="brand-name">fan<b>Control</b></span>
+        <span class="brand-name">Core<b>Breeze</b></span>
         <span class="brand-model">HP Victus 16</span>
       </div>
-      <a class="status" id="status"></a>
-      <label class="switch" title="Open fanControl in the tray when you sign in to Windows">
+      <div class="state">
+        <!-- Always what is on right now; the line below shows the last event -->
+        <div class="current" title="What is on right now">
+          <span><span class="wide">Performance profile</span><span class="narrow">Profile</span>: <b id="current-power">–</b></span>
+          <span>Fans: <b id="current-fan">–</b></span>
+        </div>
+        <a class="status" id="status"></a>
+      </div>
+      <label class="switch" title="Open CoreBreeze in the tray when you sign in to Windows">
         <span>Start with Windows</span>
         <input type="checkbox" id="autostart-switch" />
         <span class="switch-track"><span class="switch-thumb"></span></span>
@@ -126,9 +133,10 @@
               <h3>Temperature limit <span class="big-value"><b id="temp-value">80</b> °C</span></h3>
               <p class="note">Overrides the profile's fan curve</p>
               <input type="range" id="temp-range" />
-              <div class="two-cols">
-                <label title="Speed while well under the limit">Min <input type="number" class="num" id="temp-min-rpm" /></label>
-                <label title="Speed when the limit is reached">At limit <input type="number" class="num" id="temp-max-rpm" /> RPM</label>
+              <div class="two-cols temp-fields">
+                <label title="Below this temperature the fans stay at the lowest speed">Start °C <input type="number" class="num" id="temp-start" /></label>
+                <label title="Lowest speed, below the start">Min RPM <input type="number" class="num" id="temp-min-rpm" /></label>
+                <label title="Highest speed up to the limit">Max RPM <input type="number" class="num" id="temp-max-rpm" /></label>
               </div>
               <label class="check"><input type="checkbox" id="temp-use-gpu" /> GPU fan follows the GPU temperature</label>
               <p class="hint" id="temp-hint"></p>
@@ -163,7 +171,7 @@
         <div class="chart-row">
           <div class="chart-head"><b>CPU</b><span class="minmax" id="cpu-minmax"></span></div>
           <canvas class="chart" id="cpu-chart"></canvas>
-          <div class="chart-values"><span class="v-temp" id="cpu-temp-big">–°</span><span class="v-load" id="cpu-load">– %</span></div>
+          <div class="chart-values"><span class="v-temp" id="cpu-temp-big">–°</span><span class="v-load" id="cpu-load">– %</span><span class="v-ghz" id="cpu-ghz" title="Speed of the fastest core in use, turbo included">– GHz</span></div>
         </div>
         <div class="chart-row">
           <div class="chart-head"><b>GPU</b><span class="minmax" id="gpu-minmax"></span></div>
@@ -178,6 +186,7 @@
         <button class="log-toggle" id="log-toggle">Log ▸</button>
         <span>
           <button class="log-action" id="reset-button">Reset startup setting</button>
+          <button class="log-action" id="log-file" title="Show the log file, with readings and past sessions">Log file</button>
           <button class="log-action" id="log-copy">Copy</button>
           <button class="log-action" id="log-clear">Clear</button>
         </span>
