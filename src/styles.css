@@ -611,9 +611,13 @@ input[type=range]::-webkit-slider-thumb {
   font-size: 0.85rem;
 }
 
+.limit-row + .limit-row {
+  margin-top: 0.4rem;
+}
+
 .limit .hint {
   margin-top: 0.4rem;
-  min-height: 2.6em;
+  min-height: 1.3em;
 }
 
 .segment {

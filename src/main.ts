@@ -35,6 +35,8 @@ interface FanStatus {
     power: PowerMode | null
     /** Games and screen at 60 Hz. */
     limited: boolean
+    /** The CPU turbo is off now. */
+    turboOff: boolean
     learnedCpuRpm: number | null
     learnedGpuRpm: number | null
 }
@@ -57,6 +59,7 @@ const powerButtons: Record<PowerMode, HTMLButtonElement> = {
     performance: $('power-performance'),
 }
 const limitButtons = { on: $<HTMLButtonElement>('limit-on'), off: $<HTMLButtonElement>('limit-off') }
+const turboButtons = { on: $<HTMLButtonElement>('turbo-on'), off: $<HTMLButtonElement>('turbo-off') }
 const maxSwitch = $<HTMLInputElement>('max-switch')
 
 const fans = {
@@ -148,7 +151,7 @@ function setLogOpen(open: boolean) {
 /** What the fans are doing, as the backend reports it. Only shown, never saved. */
 let activeMode: Mode = 'auto'
 /** What the user picked, by hand or with a profile. This is what profiles save. */
-const chosen: { power: PowerMode | null, limited: boolean, fan: Mode } = { power: null, limited: false, fan: 'auto' }
+const chosen: { power: PowerMode | null, limited: boolean, turbo: boolean, fan: Mode } = { power: null, limited: false, turbo: false, fan: 'auto' }
 
 /** Marks what the fans are doing right now. */
 function showMode(mode: Mode) {
@@ -179,12 +182,14 @@ function showPower(mode: PowerMode | null) {
 /** What the screen reaches without the limit, once Windows tells it. */
 let screenHz = 'Normal'
 
-function showLimit(on: boolean) {
-    limitButtons.on.classList.toggle('active', on)
-    limitButtons.off.classList.toggle('active', !on)
-    $('limit-hint').textContent = on
-        ? 'Games up to 60 FPS: less heat and noise. Restart a game that was open.'
-        : chosen.power === 'omen-eco' ? 'Eco saves the most at 60 Hz; without it, it is like Balanced.' : 'Screen and games as they are in Windows.'
+function showLimits(limited: boolean, turboOff: boolean) {
+    limitButtons.on.classList.toggle('active', limited)
+    limitButtons.off.classList.toggle('active', !limited)
+    turboButtons.off.classList.toggle('active', turboOff)
+    turboButtons.on.classList.toggle('active', !turboOff)
+    $('limit-hint').textContent = limited ? '60 FPS: restart a game that was open.'
+        : turboOff ? 'No turbo: cooler, lower top speed.'
+        : 'Turbo on: faster and hotter.'
 }
 
 /** The fixed line at the top: what the backend has on, not what was clicked. */
@@ -193,8 +198,8 @@ function showCurrent(status: FanStatus | null) {
         $('current-fan').textContent = 'BIOS (sleeping or waking up)'
         return
     }
-    $('current-power').textContent = (status.power ? powerModes[status.power] : 'not set') + (status.limited ? ' · 60 Hz' : '')
-    showLimit(status.limited)
+    $('current-power').textContent = (status.power ? powerModes[status.power] : 'not set') + (status.turboOff ? '' : ' · turbo') + (status.limited ? ' · 60 Hz' : '')
+    showLimits(status.limited, status.turboOff)
     const { mode, tempRange, targetCpuRpm, targetGpuRpm } = status
     $('current-fan').textContent = {
         auto: status.guard ? `Auto · protection ${targetCpuRpm} / ${targetGpuRpm} RPM` : 'Auto (BIOS curve)',
@@ -368,8 +373,16 @@ async function applyLimit(limited: boolean) {
         if (limited) chosen.limited = false
         throw error
     }
-    showLimit(limited)
+    showLimits(limited, !chosen.turbo)
     showStatus(limited ? 'Games up to 60 FPS · screen at 60 Hz' : 'No 60 Hz limit')
+}
+
+async function applyTurbo(on: boolean) {
+    log(`Clicked: CPU turbo ${on ? 'on' : 'off'}`)
+    await invoke('set_turbo', { on })
+    chosen.turbo = on
+    showLimits(chosen.limited, !on)
+    showStatus(on ? 'CPU turbo on' : 'CPU turbo off · cooler, lower top speed')
 }
 
 let lastReading = ''
@@ -531,6 +544,8 @@ for (const [mode, button] of Object.entries(powerButtons) as [PowerMode, HTMLBut
 
 limitButtons.on.addEventListener('click', () => manualChange(() => applyLimit(true)))
 limitButtons.off.addEventListener('click', () => manualChange(() => applyLimit(false)))
+turboButtons.on.addEventListener('click', () => manualChange(() => applyTurbo(true)))
+turboButtons.off.addEventListener('click', () => manualChange(() => applyTurbo(false)))
 invoke<number[]>('screen_rates').then(rates => {
     const highest = Math.max(...rates)
     if (highest > 60) screenHz = limitButtons.off.textContent = `${highest} Hz`
@@ -542,6 +557,7 @@ invoke<number[]>('screen_rates').then(rates => {
 let profiles = withDefaultProfile(loadProfiles(), {
     power: db.getPower(),
     limited: false,
+    turbo: false,
     fan: db.getMode(),
     manual: db.getSpeeds(),
     temp: db.getTempSettings(),
@@ -613,6 +629,7 @@ function currentSettings(id: string, name: string): Profile {
         name,
         power: chosen.power,
         limited: chosen.limited,
+        turbo: chosen.turbo,
         fan: chosen.fan,
         manual: { cpuRpm: getSpeed('cpu'), gpuRpm: getSpeed('gpu') },
         temp: readTempForm(),
@@ -621,7 +638,7 @@ function currentSettings(id: string, name: string): Profile {
 
 function hasUnsavedChanges(profile: Profile) {
     const now = currentSettings(profile.id, profile.name)
-    const settings = (p: Profile) => JSON.stringify([p.power, p.limited, p.fan, p.manual, p.temp])
+    const settings = (p: Profile) => JSON.stringify([p.power, p.limited, p.turbo, p.fan, p.manual, p.temp])
     return settings(now) !== settings(profile)
 }
 
@@ -635,6 +652,7 @@ async function applyProfile(profile: Profile) {
     // changes the fans, no profile is saved with a mix of two
     chosen.power = profile.power
     chosen.limited = profile.limited
+    chosen.turbo = profile.turbo
     chosen.fan = profile.fan
     setSpeed('cpu', profile.manual.cpuRpm)
     setSpeed('gpu', profile.manual.gpuRpm)
@@ -648,6 +666,7 @@ async function applyProfile(profile: Profile) {
     else if (profile.fan === 'temp') await applyTemp(profile.temp)
     else if (profile.fan === 'max') await applyMax(true)
     else await applyAuto()
+    await applyTurbo(profile.turbo)
     // Last: without an NVIDIA driver it fails, and the fans matter more
     await applyLimit(profile.limited)
     showStatus(`Profile ${profile.name} · ${describeProfile(profile)}`)
@@ -748,6 +767,7 @@ resetButton.addEventListener('click', () => run(async () => {
         ...profiles[index],
         power: null,
         limited: false,
+        turbo: false,
         fan: 'auto',
         manual: db.getSpeeds(),
         temp: db.getTempSettings(),

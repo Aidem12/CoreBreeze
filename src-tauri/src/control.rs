@@ -21,6 +21,24 @@ const AIM: f64 = 0.65;
 /// Degrees below the limit where the speed starts to rise. From the aim up to
 /// here the temperature is fine: more speed would only be more noise.
 const CALM_END: f64 = 3.0;
+/// Below this many degrees under the limit the fan may be faster than needed,
+/// say after a hot moment: it goes down one step and waits for the heatsink to
+/// settle before the next one, so it does not swing.
+const EASE_BELOW: f64 = 5.0;
+/// Warming up by this much [degrees] in the last PEAK_MEMORY seconds, the last
+/// step is still being felt.
+const EASE_RISING: f64 = 1.0;
+const EASE_EVERY: f64 = 60.0; // seconds
+/// The first step after a hot moment goes this part of the way back to the
+/// speed from before it, if that is more.
+const EASE_BACK: f64 = 0.5;
+/// Hot again this soon [s] after a step down, twice in a row: the load comes
+/// and goes, and the speed is left alone for longer.
+const RELAPSE: f64 = 180.0;
+const RELAPSES: u32 = 2;
+const RELAPSE_WAIT: f64 = 300.0;
+const EASE: f64 = 100.0; // RPM per degree
+const EASE_MAX: f64 = 400.0; // RPM
 /// Degrees above the limit over which the speed opens from the user's top RPM
 /// to FULL_RPM, instead of jumping there at the limit.
 const MARGIN: f64 = 8.0;
@@ -123,6 +141,11 @@ impl TempSettings {
         (self.max_temp as f64 - CALM_END).max(self.aim() + DEADBAND)
     }
 
+    /// Below this the fan looks for a lower speed.
+    fn ease_to(&self) -> f64 {
+        (self.max_temp as f64 - EASE_BELOW).max(self.aim())
+    }
+
     /// Where the margin above the limit ends and the fans run at full speed.
     fn ceiling(&self) -> f64 {
         (self.max_temp as f64 + MARGIN).min(CEILING_MAX)
@@ -178,7 +201,7 @@ pub fn power_code(name: &str) -> Option<u8> {
         // HP's Quiet: the app called it Eco up to version 3.4
         "eco" => Some(0x03),
         // The Eco of OMEN Gaming Hub is Balanced for the BIOS; the rest of it
-        // is the 60 Hz limit
+        // is the 60 Hz limit. Turning the turbo off is this app's (turbo.rs)
         "omen-eco" | "balanced" => Some(0x00),
         "performance" => Some(0x01),
         _ => None,
@@ -201,10 +224,17 @@ pub struct FanControl {
     /// Time the readings have been at the limit, and warm.
     at_limit: f64,
     warm: f64,
-    /// Whether it hurries at first; the protection in Auto does not.
+    /// Whether it hurries at first and looks for lower speeds later; the
+    /// protection in Auto does not.
     quick: bool,
     /// The fan does not go under WARM_RPM.
     warm_floor: bool,
+    /// Time since the last step down.
+    eased: f64,
+    /// Speed held when the last hot moment began, until the first step down.
+    before_heat: Option<f64>,
+    /// Hot moments in a row that came soon after a step down.
+    relapses: u32,
     /// Warm enough to control; otherwise the fan stays at the lowest speed.
     engaged: bool,
     full: bool,
@@ -231,6 +261,9 @@ impl FanControl {
             warm: 0.0,
             quick: true,
             warm_floor: false,
+            eased: RELAPSE,
+            before_heat: None,
+            relapses: 0,
             engaged: false,
             full: false,
             rpm: rpm as f64,
@@ -342,7 +375,7 @@ impl FanControl {
         let (min, aim, limit) = (s.min_rpm as f64, s.aim(), s.max_temp as f64);
         let mut top = s.top_rpm(temp);
         // Below the aim the last peak counts: a dip does not slow the fans down.
-        // From there to the end of the calm part the speed stays as it is.
+        // From there to the end of the calm part nothing pushes the speed up.
         let error = if temp < aim {
             (peak - aim + DEADBAND).min(0.0)
         } else {
@@ -355,6 +388,21 @@ impl FanControl {
         let at_end = (want >= top && error > 0.0) || (want <= min && error < 0.0);
         if !at_end {
             hold += KI * error * dt * if temp > limit { BOOST } else { 1.0 };
+        }
+        // Without this, the speed of a hot moment would stay for good
+        if temp > s.calm_end() && self.before_heat.is_none() {
+            self.before_heat = Some(hold);
+            self.relapses = if self.eased < RELAPSE { self.relapses + 1 } else { 0 };
+        }
+        self.eased += dt;
+        let wait = if self.relapses >= RELAPSES { RELAPSE_WAIT } else { EASE_EVERY };
+        let spare = s.ease_to() - peak;
+        let rising = self.peaks.front().is_some_and(|(_, first)| temp > first + EASE_RISING);
+        if self.quick && spare >= 1.0 && !rising && self.now >= PEAK_MEMORY && self.eased >= wait {
+            self.eased = 0.0;
+            let back = self.before_heat.take().map_or(0.0, |before| (hold - before) * EASE_BACK);
+            hold = (hold - (EASE * spare).min(EASE_MAX).max(back)).max(min);
+            want = hold + KP * error;
         }
         self.hold = Some(hold);
 
@@ -612,6 +660,51 @@ mod tests {
         for _ in 0..60 { control.step(Some(74), &s, DT); }
         let run: Vec<u32> = (0..36).map(|_| control.step(Some(58), &s, DT)).collect();
         assert!(run[35] <= 2600, "{run:?}"); // after 90 s
+    }
+
+    /// The user's range on 2026-12-27.
+    const U: TempSettings =
+        TempSettings { start_temp: 55, max_temp: 80, min_rpm: 1000, max_rpm: 5000, use_gpu_temp: true };
+
+    fn simulate(rpm: u32, seconds: u32, watts: impl Fn(f64) -> f64) -> Vec<(f64, u32)> {
+        let (mut control, mut plant, mut rpm) = (FanControl::new(rpm, None), Plant::new(), rpm);
+        (0..(seconds as f64 / DT) as u32)
+            .map(|i| {
+                let sensor = plant.run(watts(i as f64 * DT), rpm);
+                rpm = control.step(Some(sensor), &U, DT);
+                (plant.chip, rpm)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_speed_of_a_hot_moment_does_not_stay() {
+        // 2026-12-27 11:03: 5100 RPM at 83 degrees, and still 5000 RPM two
+        // minutes after it was at 66-74 again
+        let mut control = FanControl::new(3300, Some(3300));
+        let mut after = |temp, seconds| {
+            (0..(seconds as f64 / DT) as u32).map(|_| control.step(Some(temp), &U, DT)).last().unwrap()
+        };
+        for (temp, seconds) in [(71, 60), (75, 32), (78, 10), (82, 16), (83, 34)] { after(temp, seconds); }
+        assert!(after(82, 60) > 5000);
+        for (temp, seconds) in [(80, 32), (74, 32), (72, 32), (66, 10)] { after(temp, seconds); }
+        assert!(after(68, 60) < 4000);
+        assert!(after(68, 60) < 3500);
+    }
+
+    #[test]
+    fn after_the_heat_it_settles_on_a_lower_speed() {
+        let run = simulate(3300, 2400, |t| if (600.0..900.0).contains(&t) { 92.0 } else { 62.0 });
+        let last = &run[600..];
+        assert!(last.iter().all(|r| r.0 < 78.0 && r.1 < 3000), "{last:?}");
+        assert!(spread(last) <= 150, "spread {}", spread(last));
+    }
+
+    #[test]
+    fn a_load_that_comes_and_goes_does_not_swing_the_fans() {
+        let run = simulate(2000, 2400, |t| if t % 120.0 < 60.0 { 85.0 } else { 35.0 });
+        assert!(spread(&run[480..]) <= 600, "spread {}", spread(&run[480..]));
+        assert!(run[480..].iter().all(|r| r.0 < 82.0));
     }
 
     /// Auto with a BIOS that leaves the fans at 2350 RPM. Returns the hottest

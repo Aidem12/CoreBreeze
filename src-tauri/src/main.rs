@@ -18,10 +18,12 @@ mod autostart;
 mod control;
 mod display;
 mod limit;
+mod turbo;
 mod log;
 mod sleep;
 use control::*;
 use limit::FrameLimit;
+use turbo::Turbo;
 use log::Log;
 use sleep::SleepEvent;
 use tauri::{
@@ -133,6 +135,8 @@ struct Inner {
     gpu_read: Option<Instant>,
     /// Games and screen at 60 Hz.
     limit: FrameLimit,
+    /// The CPU turbo, off unless the user turns it on.
+    turbo: Turbo,
     /// Last power mode set from the app ("eco", "omen-eco", "balanced",
     /// "performance").
     /// The BIOS keeps it in an EC register the app cannot read.
@@ -607,6 +611,8 @@ struct FanStatus {
     power: Option<String>,
     /// The 60 Hz limit is on.
     limited: bool,
+    /// The CPU turbo is off now.
+    turbo_off: bool,
     /// Speeds the temperature mode found for the load in use, to start from
     /// them next time.
     learned_cpu_rpm: Option<u32>,
@@ -633,6 +639,7 @@ async fn get_status(state: tauri::State<'_, FanState>) -> Result<Option<FanStatu
         temps: inner.temps,
         power: inner.power.clone(),
         limited: inner.limit.is_on(),
+        turbo_off: inner.turbo.is_off(),
         learned_cpu_rpm: inner.temp_mode.as_ref().and_then(|m| m.cpu.learned()),
         learned_gpu_rpm: inner.temp_mode.as_ref().and_then(|m| m.gpu.learned()),
     }))
@@ -734,6 +741,18 @@ async fn set_frame_limit(state: tauri::State<'_, FanState>, on: bool) -> Result<
     if let Some(warning) = warning {
         inner.log(format!("Warning: only part of the 60 Hz limit is on. {warning}"));
     }
+    Ok(())
+}
+
+/// The CPU turbo is off with every performance profile unless the user turns it on.
+#[tauri::command]
+async fn set_turbo(state: tauri::State<'_, FanState>, on: bool) -> Result<(), String> {
+    let mut inner = state.inner.lock().unwrap();
+    if on != inner.turbo.is_off() {
+        return Ok(());
+    }
+    if on { inner.turbo.turn_on()? } else { inner.turbo.turn_off()? }
+    inner.log(if on { "CPU turbo as Windows had it" } else { "CPU turbo off" });
     Ok(())
 }
 
@@ -925,6 +944,9 @@ fn release_fans(app: &AppHandle) {
             inner.log(format!("✗ 60 Hz limit: {e}"));
         }
     }
+    if let Err(e) = inner.turbo.turn_on() {
+        inner.log(format!("✗ CPU turbo: {e}"));
+    }
     inner.helper = None;
     inner.log.record("Closed");
 }
@@ -1008,6 +1030,11 @@ fn main() {
                 Ok(false) => {}
                 Err(e) => inner.log(format!("✗ 60 Hz limit of the last session: {e}")),
             }
+            match inner.turbo.open(&folder) {
+                Ok(true) => inner.log("CPU turbo given back: the last session left it off"),
+                Ok(false) => {}
+                Err(e) => inner.log(format!("✗ CPU turbo of the last session: {e}")),
+            }
             inner.log(format!("Using {}", script.display()));
             if !cfg!(debug_assertions) {
                 let moved = std::env::current_exe()
@@ -1032,6 +1059,7 @@ fn main() {
             set_auto,
             set_power_mode,
             set_frame_limit,
+            set_turbo,
             screen_rates,
             set_max_fan,
             take_log,

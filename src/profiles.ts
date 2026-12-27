@@ -9,6 +9,8 @@ export interface Profile {
     power: PowerMode | null
     /** Games at 60 FPS and the screen at 60 Hz. */
     limited: boolean
+    /** The CPU may use its turbo; off unless the user turned it on. */
+    turbo: boolean
     fan: Mode
     manual: { cpuRpm: number, gpuRpm: number }
     temp: TempSettings
@@ -32,6 +34,7 @@ function sanitize(raw: any): Profile | null {
         name: raw.name.slice(0, NAME_MAX),
         power,
         limited: raw.limited === true,
+        turbo: raw.turbo === true,
         fan,
         manual: { cpuRpm: clampRpm(Number(raw.manual?.cpuRpm)), gpuRpm: clampRpm(Number(raw.manual?.gpuRpm)) },
         temp: {
@@ -115,7 +118,7 @@ export function describeProfile(p: Profile) {
         temp: `fans hold ${p.temp.startTemp}-${p.temp.maxTemp} °C (${p.temp.minRpm}-${p.temp.maxRpm} RPM)`,
         max: 'fans at full speed',
     }[p.fan]
-    return `${power} · ${p.limited ? '60 Hz · ' : ''}${fan}`
+    return `${power} · ${p.turbo ? 'turbo · ' : ''}${p.limited ? '60 Hz · ' : ''}${fan}`
 }
 
 export function isDefaultProfile(p: Profile | undefined | null) {
