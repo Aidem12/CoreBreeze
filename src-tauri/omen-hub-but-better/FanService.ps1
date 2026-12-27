@@ -8,7 +8,7 @@
 #   SET <cpu> <gpu>  -> OK          (levels are RPM / 100, 0-255)
 #   MAX <0|1>        -> OK          (BIOS "max fan speed" switch)
 #   AUTO             -> OK          (fans back on the BIOS curve)
-#   POWER <0|1|3>    -> OK          (HP thermal profile: 0 balanced, 1 performance, 3 eco/quiet)
+#   POWER <0|1|3>    -> OK          (HP thermal profile: 0 balanced (also Eco), 1 performance, 3 quiet)
 #   TEMP             -> OK <cpuC> <biosC> <cpuLoad%> <cpuMHz>  (-1 if unknown)
 #   GPUTEMP          -> OK <gpuC> <gpuLoad%>          (NVIDIA GPU via nvidia-smi, -1 if unknown)
 #

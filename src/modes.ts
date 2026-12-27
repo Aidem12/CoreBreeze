@@ -10,7 +10,7 @@ export const GAUGE_MAX_RPM = 6000
 export const RPM_LOW_WARNING = 2000
 
 export type Mode = "auto" | "manual" | "temp" | "max"
-export type PowerMode = "eco" | "balanced" | "performance"
+export type PowerMode = "eco" | "omen-eco" | "balanced" | "performance"
 
 // Temperature mode limits (the backend checks them too)
 export const TEMP_MIN = 50
@@ -20,8 +20,14 @@ export const START_MIN = 40
 export const RANGE_MIN = 10
 /** Where the start was before it could be chosen: this far below the limit. */
 const RANGE_DEFAULT = 20
-/** Where in the range the temperature is held (AIM in control.rs). */
-export const TEMP_AIM = 0.65
+/** The part of the range where the speed is left alone (AIM and CALM_END in control.rs). */
+const TEMP_AIM = 0.65
+const TEMP_CALM_END = 3
+
+export function heldRange(s: TempSettings): [number, number] {
+    const aim = s.startTemp + TEMP_AIM * (s.maxTemp - s.startTemp)
+    return [Math.round(aim), Math.round(Math.max(s.maxTemp - TEMP_CALM_END, aim + 1))]
+}
 
 export interface TempSettings {
     startTemp: number
@@ -47,8 +53,10 @@ export const presets: Preset[] = [
     { name: "Extreme", cpuRpm: 5000, gpuRpm: 5000 },
 ]
 
+/** "eco" is what saved profiles call it; the BIOS profile is HP's Quiet. */
 export const powerModes: Record<PowerMode, string> = {
-    eco: "Eco",
+    eco: "Quiet",
+    "omen-eco": "Eco",
     balanced: "Balanced",
     performance: "Performance",
 }

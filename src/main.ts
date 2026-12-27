@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/tauri'
+import { getVersion } from '@tauri-apps/api/app'
 import { db } from './database'
 import { Gauge } from './gauge'
 import { HistoryChart } from './chart'
@@ -9,7 +10,7 @@ import {
 import {
     Mode, PowerMode, TempSettings, presets, powerModes, clampRpm, clampStart,
     RPM_MIN, RPM_MAX, RPM_STEP, RPM_LOW_WARNING, GAUGE_MAX_RPM,
-    TEMP_MIN, TEMP_MAX, START_MIN, RANGE_MIN, TEMP_AIM,
+    TEMP_MIN, TEMP_MAX, START_MIN, RANGE_MIN, heldRange,
 } from './modes'
 
 interface FanStatus {
@@ -17,6 +18,8 @@ interface FanStatus {
     gpuRpm: number
     maxFan: boolean
     mode: Mode
+    /** In Auto, the app is raising the fans because the BIOS does not. */
+    guard: boolean
     targetCpuRpm: number | null
     targetGpuRpm: number | null
     /** Start and limit of the temperature mode in use. */
@@ -30,6 +33,8 @@ interface FanStatus {
         gpuLoad: number | null
     }
     power: PowerMode | null
+    /** Games and screen at 60 Hz. */
+    limited: boolean
     learnedCpuRpm: number | null
     learnedGpuRpm: number | null
 }
@@ -47,9 +52,11 @@ const modeButtons: Record<View, HTMLButtonElement> = {
 }
 const powerButtons: Record<PowerMode, HTMLButtonElement> = {
     eco: $('power-eco'),
+    'omen-eco': $('power-omen-eco'),
     balanced: $('power-balanced'),
     performance: $('power-performance'),
 }
+const limitButtons = { on: $<HTMLButtonElement>('limit-on'), off: $<HTMLButtonElement>('limit-off') }
 const maxSwitch = $<HTMLInputElement>('max-switch')
 
 const fans = {
@@ -95,6 +102,9 @@ const profileName = $<HTMLInputElement>('profile-name')
 const profileNew = $<HTMLButtonElement>('profile-new')
 const profileTools = $('profile-tools')
 
+// The version of the running program, not of this page
+getVersion().then(version => { $('version').textContent = `v${version}` }).catch(() => {})
+
 // ---------- Log ----------
 
 const LOG_LINES = 300
@@ -138,7 +148,7 @@ function setLogOpen(open: boolean) {
 /** What the fans are doing, as the backend reports it. Only shown, never saved. */
 let activeMode: Mode = 'auto'
 /** What the user picked, by hand or with a profile. This is what profiles save. */
-const chosen: { power: PowerMode | null, fan: Mode } = { power: null, fan: 'auto' }
+const chosen: { power: PowerMode | null, limited: boolean, fan: Mode } = { power: null, limited: false, fan: 'auto' }
 
 /** Marks what the fans are doing right now. */
 function showMode(mode: Mode) {
@@ -166,16 +176,28 @@ function showPower(mode: PowerMode | null) {
     autoSubtitle.textContent = mode ? `BIOS curve of ${powerModes[mode]}` : 'BIOS curve of the profile'
 }
 
+/** What the screen reaches without the limit, once Windows tells it. */
+let screenHz = 'Normal'
+
+function showLimit(on: boolean) {
+    limitButtons.on.classList.toggle('active', on)
+    limitButtons.off.classList.toggle('active', !on)
+    $('limit-hint').textContent = on
+        ? 'Games up to 60 FPS: less heat and noise. Restart a game that was open.'
+        : chosen.power === 'omen-eco' ? 'Eco saves the most at 60 Hz; without it, it is like Balanced.' : 'Screen and games as they are in Windows.'
+}
+
 /** The fixed line at the top: what the backend has on, not what was clicked. */
 function showCurrent(status: FanStatus | null) {
     if (!status) {
         $('current-fan').textContent = 'BIOS (sleeping or waking up)'
         return
     }
-    $('current-power').textContent = status.power ? powerModes[status.power] : 'not set'
+    $('current-power').textContent = (status.power ? powerModes[status.power] : 'not set') + (status.limited ? ' · 60 Hz' : '')
+    showLimit(status.limited)
     const { mode, tempRange, targetCpuRpm, targetGpuRpm } = status
     $('current-fan').textContent = {
-        auto: 'Auto (BIOS curve)',
+        auto: status.guard ? `Auto · protection ${targetCpuRpm} / ${targetGpuRpm} RPM` : 'Auto (BIOS curve)',
         manual: `Manual ${targetCpuRpm} / ${targetGpuRpm} RPM`,
         temp: `Temperature ${tempRange?.join('-')} °C`,
         max: 'Max fan',
@@ -248,7 +270,7 @@ function updateTempHint() {
     const s = readTempForm()
     tempValue.textContent = String(s.maxTemp)
     tempHint.textContent =
-        `Finds the speed that holds about ${Math.round(s.startTemp + TEMP_AIM * (s.maxTemp - s.startTemp))} °C. ` +
+        `Finds the speed that holds about ${heldRange(s).join('-')} °C. ` +
         `Above ${s.maxTemp} °C it opens gradually to full speed.`
 }
 
@@ -335,6 +357,19 @@ async function applyPower(mode: PowerMode) {
     db.setPower(mode)
     showPower(mode)
     showStatus(`Power mode · ${powerModes[mode]}`)
+}
+
+async function applyLimit(limited: boolean) {
+    log(`Clicked: ${limited ? '60 Hz' : screenHz}`)
+    chosen.limited = limited
+    try {
+        await invoke('set_frame_limit', { on: limited })
+    } catch (error) {
+        if (limited) chosen.limited = false
+        throw error
+    }
+    showLimit(limited)
+    showStatus(limited ? 'Games up to 60 FPS · screen at 60 Hz' : 'No 60 Hz limit')
 }
 
 let lastReading = ''
@@ -494,11 +529,19 @@ for (const [mode, button] of Object.entries(powerButtons) as [PowerMode, HTMLBut
     button.addEventListener('click', () => manualChange(() => applyPower(mode)))
 }
 
+limitButtons.on.addEventListener('click', () => manualChange(() => applyLimit(true)))
+limitButtons.off.addEventListener('click', () => manualChange(() => applyLimit(false)))
+invoke<number[]>('screen_rates').then(rates => {
+    const highest = Math.max(...rates)
+    if (highest > 60) screenHz = limitButtons.off.textContent = `${highest} Hz`
+}).catch(() => {})
+
 // ---------- My profiles ----------
 
 // Default starts from the settings earlier versions kept
 let profiles = withDefaultProfile(loadProfiles(), {
     power: db.getPower(),
+    limited: false,
     fan: db.getMode(),
     manual: db.getSpeeds(),
     temp: db.getTempSettings(),
@@ -569,6 +612,7 @@ function currentSettings(id: string, name: string): Profile {
         id,
         name,
         power: chosen.power,
+        limited: chosen.limited,
         fan: chosen.fan,
         manual: { cpuRpm: getSpeed('cpu'), gpuRpm: getSpeed('gpu') },
         temp: readTempForm(),
@@ -577,7 +621,7 @@ function currentSettings(id: string, name: string): Profile {
 
 function hasUnsavedChanges(profile: Profile) {
     const now = currentSettings(profile.id, profile.name)
-    const settings = (p: Profile) => JSON.stringify([p.power, p.fan, p.manual, p.temp])
+    const settings = (p: Profile) => JSON.stringify([p.power, p.limited, p.fan, p.manual, p.temp])
     return settings(now) !== settings(profile)
 }
 
@@ -590,6 +634,7 @@ async function applyProfile(profile: Profile) {
     // First the whole choice, at once: if the BIOS then fails, or something else
     // changes the fans, no profile is saved with a mix of two
     chosen.power = profile.power
+    chosen.limited = profile.limited
     chosen.fan = profile.fan
     setSpeed('cpu', profile.manual.cpuRpm)
     setSpeed('gpu', profile.manual.gpuRpm)
@@ -603,6 +648,8 @@ async function applyProfile(profile: Profile) {
     else if (profile.fan === 'temp') await applyTemp(profile.temp)
     else if (profile.fan === 'max') await applyMax(true)
     else await applyAuto()
+    // Last: without an NVIDIA driver it fails, and the fans matter more
+    await applyLimit(profile.limited)
     showStatus(`Profile ${profile.name} · ${describeProfile(profile)}`)
 }
 
@@ -700,6 +747,7 @@ resetButton.addEventListener('click', () => run(async () => {
     profiles[index] = {
         ...profiles[index],
         power: null,
+        limited: false,
         fan: 'auto',
         manual: db.getSpeeds(),
         temp: db.getTempSettings(),

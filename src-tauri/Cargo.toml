@@ -1,6 +1,6 @@
 [package]
 name = "CoreBreeze"
-version = "3.4.1"
+version = "3.6.0"
 description = "Fan control for HP Victus 16 laptops"
 authors = ["Giacomix02", "Aidem12"]
 license = "GPL-3.0-only"
@@ -19,7 +19,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.48", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.48", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # this feature is used for production builds or when `devPath` points to the filesystem

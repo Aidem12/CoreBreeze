@@ -18,6 +18,9 @@ pub const FULL_RPM: u32 = 5800;
 // Temperature mode, from CoreSense: a slow PI control on filtered readings.
 /// Where between the start and the limit the temperature is held (0-1).
 const AIM: f64 = 0.65;
+/// Degrees below the limit where the speed starts to rise. From the aim up to
+/// here the temperature is fine: more speed would only be more noise.
+const CALM_END: f64 = 3.0;
 /// Degrees above the limit over which the speed opens from the user's top RPM
 /// to FULL_RPM, instead of jumping there at the limit.
 const MARGIN: f64 = 8.0;
@@ -33,6 +36,10 @@ const SMOOTH: f64 = 4.0;
 /// How long a peak is remembered [s]. The fans only slow down when the last
 /// peak was cool, not in every dip between bursts of load.
 const PEAK_MEMORY: f64 = 60.0;
+/// This far below the aim [degrees] for COLD_AFTER seconds the load is over:
+/// the old peaks are forgotten and the fans slow down faster.
+const COLD: f64 = 12.0;
+const COLD_AFTER: f64 = 45.0;
 /// Degrees around the aim where the learned speed does not change.
 const DEADBAND: f64 = 1.0;
 const KP: f64 = 60.0; // RPM per degree
@@ -44,9 +51,24 @@ const OUT_DEADBAND: f64 = 120.0;
 // RPM per second
 const UP: f64 = 50.0;
 const DOWN: f64 = 30.0;
+const COLD_DOWN: f64 = 80.0;
 const IDLE_DOWN: f64 = 100.0;
 const FULL_UP: f64 = 80.0;
 const CRITICAL_UP: f64 = 400.0;
+// A laptop that was idle has the fans slow when a game starts, and the slow
+// steps above take a minute to catch up.
+/// From here on, or from the start if it is higher, the fan does not stay
+/// under WARM_RPM.
+const WARM: i32 = 60;
+const WARM_RPM: f64 = 2000.0;
+/// At the limit it goes straight to HOT_RPM and continues from there.
+const HOT_RPM: f64 = 3000.0;
+/// Readings this long [s] count, one alone does not.
+const SURE_AFTER: f64 = 4.0;
+const QUICK_UP: f64 = 250.0;
+/// Both fans cool the same heatsink: the GPU fan runs at least at this part of
+/// the CPU fan's speed.
+const HELP: f64 = 0.8;
 /// Degrees below the start where the fans go back to the lowest speed.
 const RELEASE: f64 = 3.0;
 /// Degrees below the end of the margin where full speed ends.
@@ -62,6 +84,24 @@ const LEARN_NEAR: f64 = 3.0;
 pub const START_MIN: i32 = 40;
 pub const RANGE_MIN: i32 = 10;
 
+// Protection in Auto: some BIOS curves (Quiet on the Victus 16) keep the fans
+// at about 2400 RPM however hot the CPU gets.
+/// This hot for GUARD_AFTER seconds, the app takes the fans. The CPU sensor
+/// updates every 16 s, so one hot update alone does not count.
+const GUARD_HOT: i32 = 78;
+const GUARD_AFTER: f64 = 20.0;
+/// Fans at this speed or above mean that the BIOS is already reacting.
+const GUARD_BIOS_REACTS: u32 = 3000;
+/// This cool for GUARD_COOL_AFTER seconds, the BIOS gets the fans back.
+const GUARD_COOL: i32 = 66;
+const GUARD_COOL_AFTER: f64 = 60.0;
+/// Without readings for this long [s] the BIOS gets the fans back too.
+const GUARD_BLIND: f64 = 30.0;
+/// Range it holds, and its top speed up to the end of that range.
+const GUARD_START: i32 = 58;
+const GUARD_LIMIT: i32 = 78;
+const GUARD_MAX_RPM: u32 = 4000;
+
 #[derive(Clone, Copy, Debug)]
 pub struct TempSettings {
     /// The fans leave `min_rpm` from here on.
@@ -73,9 +113,14 @@ pub struct TempSettings {
 }
 
 impl TempSettings {
-    /// Temperature the control tries to hold.
+    /// Lowest temperature the control tries to hold.
     pub fn aim(&self) -> f64 {
         self.start_temp as f64 + AIM * (self.max_temp - self.start_temp) as f64
+    }
+
+    /// Highest temperature that is still left alone.
+    pub fn calm_end(&self) -> f64 {
+        (self.max_temp as f64 - CALM_END).max(self.aim() + DEADBAND)
     }
 
     /// Where the margin above the limit ends and the fans run at full speed.
@@ -94,6 +139,11 @@ impl TempSettings {
         let over = ((temp - limit) / (self.ceiling() - limit)).clamp(0.0, 1.0);
         max + (self.full_rpm() - max) * over
     }
+}
+
+/// Speed of the GPU fan [RPM] when the CPU fan needs `cpu_rpm`.
+pub fn gpu_fan_helping(gpu_rpm: u32, cpu_rpm: u32) -> u32 {
+    gpu_rpm.max((cpu_rpm as f64 * HELP) as u32)
 }
 
 pub fn rpm_to_level(rpm: u32) -> u8 {
@@ -125,8 +175,11 @@ pub fn parse_mhz(reply: &str) -> Option<i32> {
 /// HP thermal profiles of the Victus 16-d/16-e (Linux hp-wmi HP_VICTUS_THERMAL_PROFILE_*).
 pub fn power_code(name: &str) -> Option<u8> {
     match name {
+        // HP's Quiet: the app called it Eco up to version 3.4
         "eco" => Some(0x03),
-        "balanced" => Some(0x00),
+        // The Eco of OMEN Gaming Hub is Balanced for the BIOS; the rest of it
+        // is the 60 Hz limit
+        "omen-eco" | "balanced" => Some(0x00),
         "performance" => Some(0x01),
         _ => None,
     }
@@ -143,6 +196,15 @@ pub struct FanControl {
     missing: f64,
     /// Time the readings have been critical.
     critical: f64,
+    /// Time the temperature has been far below the aim.
+    cold: f64,
+    /// Time the readings have been at the limit, and warm.
+    at_limit: f64,
+    warm: f64,
+    /// Whether it hurries at first; the protection in Auto does not.
+    quick: bool,
+    /// The fan does not go under WARM_RPM.
+    warm_floor: bool,
     /// Warm enough to control; otherwise the fan stays at the lowest speed.
     engaged: bool,
     full: bool,
@@ -164,6 +226,11 @@ impl FanControl {
             peaks: VecDeque::new(),
             missing: 0.0,
             critical: 0.0,
+            cold: 0.0,
+            at_limit: 0.0,
+            warm: 0.0,
+            quick: true,
+            warm_floor: false,
             engaged: false,
             full: false,
             rpm: rpm as f64,
@@ -192,7 +259,14 @@ impl FanControl {
             return self.rpm.round() as u32;
         };
         self.missing = 0.0;
-        let (temp, peak) = self.filter(reading, dt);
+        let (temp, mut peak) = self.filter(reading, dt);
+
+        self.cold = if temp <= s.aim() - COLD { self.cold + dt } else { 0.0 };
+        let cold = self.cold >= COLD_AFTER;
+        if cold {
+            self.peaks.retain(|(t, _)| *t > self.now - COLD_AFTER);
+            peak = self.peaks.iter().fold(temp, |max, p| max.max(p.1));
+        }
 
         let critical = CRITICAL.max(s.ceiling() as i32);
         self.critical = if reading >= critical { self.critical + dt } else { 0.0 };
@@ -211,15 +285,35 @@ impl FanControl {
             self.engaged = false;
         }
 
+        let warm = WARM.max(s.start_temp);
+        self.warm = if reading >= warm { self.warm + dt } else { 0.0 };
+        if self.quick && self.warm >= SURE_AFTER {
+            self.warm_floor = true;
+        } else if peak < warm as f64 - RELEASE {
+            self.warm_floor = false;
+        }
+        self.at_limit = if reading >= s.max_temp { self.at_limit + dt } else { 0.0 };
+        let hot = self.quick && self.at_limit >= SURE_AFTER;
+        let floor = match (hot, self.warm_floor) {
+            (true, _) => HOT_RPM.min(max),
+            (_, true) => WARM_RPM.min(max),
+            _ => min,
+        };
+        if hot {
+            self.engaged = true;
+            self.hold = Some(self.hold.unwrap_or(self.rpm).max(floor));
+        }
+
         let (want, up, down) = if self.full {
             (s.full_rpm(), if urgent { CRITICAL_UP } else { FULL_UP }, DOWN)
         } else if self.engaged {
-            (self.wanted(temp, peak, s, dt), UP, DOWN)
+            (self.wanted(temp, peak, s, dt), UP, if cold { COLD_DOWN } else { DOWN })
         } else {
             (min, UP, IDLE_DOWN)
         };
-        let want = want.clamp(min, s.full_rpm());
-        if (want - self.rpm).abs() > OUT_DEADBAND || self.full || !self.engaged {
+        let want = want.max(floor).clamp(min, s.full_rpm());
+        let up = if self.rpm < floor { up.max(QUICK_UP.min((floor - self.rpm) / dt)) } else { up };
+        if (want - self.rpm).abs() > OUT_DEADBAND || self.full || !self.engaged || self.rpm < floor {
             self.rpm += (want - self.rpm).clamp(-down * dt, up * dt);
         }
         self.learn(peak, s, dt);
@@ -248,8 +342,12 @@ impl FanControl {
         let (min, aim, limit) = (s.min_rpm as f64, s.aim(), s.max_temp as f64);
         let mut top = s.top_rpm(temp);
         // Below the aim the last peak counts: a dip does not slow the fans down.
-        let error = if temp < aim { (peak - aim).min(0.0) } else { temp - aim };
-        let error = error.signum() * (error.abs() - DEADBAND).max(0.0);
+        // From there to the end of the calm part the speed stays as it is.
+        let error = if temp < aim {
+            (peak - aim + DEADBAND).min(0.0)
+        } else {
+            (temp - s.calm_end()).max(0.0)
+        };
 
         let mut hold = self.hold.unwrap_or(self.rpm).clamp(min, top);
         let mut want = hold + KP * error;
@@ -280,6 +378,68 @@ impl FanControl {
         if self.steady >= LEARN_AFTER {
             self.learned = self.hold.map(|rpm| rpm.min(s.max_rpm as f64));
         }
+    }
+}
+
+/// Tells when Auto needs help: hot for a while.
+#[derive(Default)]
+pub struct HeatWatch {
+    hot: f64,
+}
+
+impl HeatWatch {
+    /// `cpu` and `gpu` [degrees], `dt` seconds after the previous call.
+    pub fn step(&mut self, cpu: Option<i32>, gpu: Option<i32>, dt: f64) -> bool {
+        let hot = [cpu, gpu].iter().flatten().any(|t| *t >= GUARD_HOT);
+        self.hot = if hot { self.hot + dt.clamp(0.5, 8.0) } else { 0.0 };
+        self.hot >= GUARD_AFTER
+    }
+}
+
+/// Protection in Auto: drives the fans from the speed the BIOS had them at,
+/// never slower, until the laptop is cool again.
+pub struct Guard {
+    fans: [(FanControl, TempSettings); 2],
+    cool: f64,
+    missing: f64,
+}
+
+impl Guard {
+    /// Takes the fans over from the BIOS (speeds of the CPU and GPU fans), or
+    /// None if the BIOS is already speeding them up.
+    pub fn new(cpu_rpm: u32, gpu_rpm: u32) -> Option<Self> {
+        if cpu_rpm.max(gpu_rpm) >= GUARD_BIOS_REACTS {
+            return None;
+        }
+        let fan = |rpm: u32| {
+            let settings = TempSettings {
+                start_temp: GUARD_START,
+                max_temp: GUARD_LIMIT,
+                min_rpm: rpm.max(MIN_LEVEL * RPM_PER_LEVEL),
+                max_rpm: GUARD_MAX_RPM,
+                use_gpu_temp: true,
+            };
+            (FanControl { quick: false, ..FanControl::new(settings.min_rpm, None) }, settings)
+        };
+        Some(Guard { fans: [fan(cpu_rpm), fan(gpu_rpm)], cool: 0.0, missing: 0.0 })
+    }
+
+    /// Next speeds (CPU, GPU) [RPM]; None hands the fans back to the BIOS.
+    pub fn step(&mut self, cpu: Option<i32>, gpu: Option<i32>, dt: f64) -> Option<(u32, u32)> {
+        let dt = dt.clamp(0.5, 8.0);
+        self.missing = if cpu.is_none() { self.missing + dt } else { 0.0 };
+        let cool = [cpu, gpu].iter().flatten().all(|t| *t <= GUARD_COOL);
+        self.cool = if cool && cpu.is_some() { self.cool + dt } else { 0.0 };
+        if self.missing >= GUARD_BLIND || self.cool >= GUARD_COOL_AFTER {
+            return None;
+        }
+        // Without an NVIDIA reading the GPU fan follows the CPU
+        let temps = [cpu, gpu.or(cpu)];
+        let [cpu_rpm, gpu_rpm] = std::array::from_fn(|i| {
+            let (control, settings) = &mut self.fans[i];
+            control.step(temps[i], settings, dt)
+        });
+        Some((cpu_rpm, gpu_rpm))
     }
 }
 
@@ -408,6 +568,101 @@ mod tests {
     }
 
     #[test]
+    fn below_the_limit_more_speed_is_not_asked_for() {
+        // 2026-12-27, range 55-75: at 72 degrees it went from 3500 to 4700 RPM
+        let s = TempSettings { start_temp: 55, max_temp: 75, min_rpm: 1000, max_rpm: 5000, use_gpu_temp: true };
+        let mut control = FanControl::new(3500, None);
+        let rpm = (0..400).map(|_| control.step(Some(72), &s, DT)).last();
+        assert_eq!(rpm, Some(3500));
+        let rpm = (0..100).map(|_| control.step(Some(76), &s, DT)).last();
+        assert!(rpm > Some(4000), "{rpm:?}");
+    }
+
+    #[test]
+    fn a_game_starting_does_not_find_the_fans_slow() {
+        // 2026-12-27 04:52, range 55-80: 1100 RPM at 71 degrees, then 88 and 96.
+        // 30 s after the first hot reading it was still at 2500 RPM.
+        let s = TempSettings { start_temp: 55, max_temp: 80, min_rpm: 1000, max_rpm: 5000, use_gpu_temp: true };
+        let mut control = FanControl::new(1100, None);
+        for _ in 0..60 { control.step(Some(58), &s, DT); }
+        assert!(control.step(Some(58), &s, DT) <= 1100); // still silent when idle
+        for _ in 0..8 { control.step(Some(71), &s, DT); }
+        assert!(control.rpm >= 2000.0, "{}", control.rpm);
+        let run: Vec<u32> = (0..15).map(|i| control.step(Some(if i < 8 { 88 } else { 96 }), &s, DT)).collect();
+        assert!(run[5] >= 3000 && run[14] > 4000, "{run:?}");
+        // One odd reading is still ignored
+        let mut control = FanControl::new(1000, None);
+        for _ in 0..30 { control.step(Some(50), &s, DT); }
+        assert_eq!(control.step(Some(90), &s, DT), 1000);
+        assert_eq!((0..5).map(|_| control.step(Some(50), &s, DT)).max(), Some(1000));
+    }
+
+    #[test]
+    fn the_gpu_fan_helps_the_cpu_fan() {
+        assert_eq!(gpu_fan_helping(1000, 5000), 4000);
+        assert_eq!(gpu_fan_helping(3000, 2000), 3000);
+        assert_eq!(rpm_to_level(gpu_fan_helping(1000, 1000)), 10);
+    }
+
+    #[test]
+    fn slows_down_soon_when_the_load_is_over() {
+        // 2026-12-27, range 55-80: 4900 RPM for a minute at 53-59 degrees
+        let s = TempSettings { start_temp: 55, max_temp: 80, min_rpm: 1000, max_rpm: 5000, use_gpu_temp: true };
+        let mut control = FanControl::new(4900, None);
+        for _ in 0..60 { control.step(Some(74), &s, DT); }
+        let run: Vec<u32> = (0..36).map(|_| control.step(Some(58), &s, DT)).collect();
+        assert!(run[35] <= 2600, "{run:?}"); // after 90 s
+    }
+
+    /// Auto with a BIOS that leaves the fans at 2350 RPM. Returns the hottest
+    /// chip and the speed at the end, and how often the app took the fans.
+    fn auto(seconds: u32, watts: impl Fn(f64) -> f64) -> (f64, u32, u32) {
+        let (mut plant, mut watch) = (Plant::new(), HeatWatch::default());
+        let mut guard: Option<Guard> = None;
+        let (mut rpm, mut times, mut hottest) = (2350, 0, 0.0);
+        let steps = (seconds as f64 / DT) as u32;
+        for i in 0..steps {
+            let sensor = Some(plant.run(watts(i as f64 * DT), rpm));
+            if guard.is_none() && watch.step(sensor, Some(57), DT) {
+                guard = Guard::new(rpm, 2500);
+                watch = HeatWatch::default();
+                times += 1;
+            }
+            rpm = match guard.as_mut().map(|g| g.step(sensor, Some(57), DT)) {
+                Some(Some((cpu, _))) => cpu,
+                _ => { guard = None; 2350 }
+            };
+            assert!(rpm >= 2350);
+            if i > steps / 2 { hottest = f64::max(hottest, plant.chip); }
+        }
+        (hottest, rpm, times)
+    }
+
+    #[test]
+    fn auto_gets_help_when_the_bios_does_not_react() {
+        // Would stay at 83 degrees with the BIOS speed
+        let (hottest, rpm, times) = auto(1800, |_| 70.0);
+        assert!(hottest < 79.0, "{hottest} at {rpm} RPM");
+        assert_eq!(times, 1);
+        assert!(rpm < 4000, "{rpm}");
+        // Cool again: the BIOS gets the fans back
+        assert_eq!(auto(1800, |t| if t < 900.0 { 70.0 } else { 25.0 }).1, 2350);
+        // Light work never needs it
+        assert_eq!(auto(1800, |_| 50.0).2, 0);
+    }
+
+    #[test]
+    fn auto_is_left_alone_when_the_bios_reacts_or_the_sensor_is_lost() {
+        assert!(Guard::new(3200, 2500).is_none());
+        let mut watch = HeatWatch::default();
+        assert!(!(0..100).any(|_| watch.step(None, None, DT)));
+        assert!(!(0..6).any(|_| watch.step(Some(85), None, DT))); // one sensor update
+        let mut guard = Guard::new(2400, 2600).unwrap();
+        assert!(guard.step(None, Some(57), DT).is_some());
+        assert!((0..20).any(|_| guard.step(None, Some(57), DT).is_none()));
+    }
+
+    #[test]
     fn replies_parse_with_unknowns() {
         assert_eq!(parse_temps("54 -1"), vec![Some(54), None]);
         assert_eq!(rpm_to_level(2950), 30);
@@ -418,6 +673,7 @@ mod tests {
         assert_eq!(parse_mhz("54 50 20 -1"), None);
         assert_eq!(parse_mhz("54 50 20"), None);
         assert_eq!(power_code("eco"), Some(3));
+        assert_eq!(power_code("omen-eco"), power_code("balanced"));
         assert_eq!(power_code("turbo"), None);
     }
 }

@@ -16,9 +16,12 @@ use serde::Serialize;
 
 mod autostart;
 mod control;
+mod display;
+mod limit;
 mod log;
 mod sleep;
 use control::*;
+use limit::FrameLimit;
 use log::Log;
 use sleep::SleepEvent;
 use tauri::{
@@ -31,7 +34,14 @@ use tauri::{
 const REAPPLY_EVERY: Duration = Duration::from_secs(60);
 /// How often temperatures are read and the temperature mode adjusts the fans.
 const CONTROL_EVERY: Duration = Duration::from_secs(2);
-/// A longer gap than this between two steps means Windows paused the app.
+/// How often an idle GPU is read. Each reading runs nvidia-smi, which wakes the
+/// GPU up and makes it draw power; one in use is read at every step.
+const GPU_IDLE_EVERY: Duration = Duration::from_secs(20);
+/// From this load [%] or temperature on the GPU counts as in use.
+const GPU_BUSY_LOAD: i32 = 5;
+const GPU_WARM: i32 = 68;
+/// A longer gap than this between two steps means Windows paused the app, or
+/// was too busy to answer.
 const PAUSE_GAP: Duration = Duration::from_secs(15);
 /// After waking up the BIOS keeps the fans this long, until the sensors settle.
 const WAKE_DELAY: Duration = Duration::from_secs(5);
@@ -112,11 +122,19 @@ struct Inner {
     last_applied: Option<Instant>,
     /// Set while the temperature mode drives the fans.
     temp_mode: Option<TempMode>,
+    /// Set while Auto needs help: the BIOS leaves the fans slow in the heat.
+    guard: Option<Guard>,
+    heat: HeatWatch,
     /// The max fan switch was turned on from the app.
     max_on: bool,
     sleep: Sleep,
     temps: Temps,
-    /// Last power mode set from the app ("eco", "balanced", "performance").
+    /// When the GPU was last read.
+    gpu_read: Option<Instant>,
+    /// Games and screen at 60 Hz.
+    limit: FrameLimit,
+    /// Last power mode set from the app ("eco", "omen-eco", "balanced",
+    /// "performance").
     /// The BIOS keeps it in an EC register the app cannot read.
     power: Option<String>,
     log: Log,
@@ -312,6 +330,8 @@ impl Inner {
             "max"
         } else if self.temp_mode.is_some() {
             "temp"
+        } else if self.guard.is_some() {
+            "auto"
         } else if self.target.is_some() {
             "manual"
         } else {
@@ -335,7 +355,13 @@ impl Inner {
                 self.temps.cpu_mhz = None;
             }
         }
-        // Always read, so the window can show it next to the GPU fan.
+        // Read in every mode, so the window can show it next to the GPU fan.
+        let busy = self.temps.gpu_load.map_or(false, |load| load >= GPU_BUSY_LOAD)
+            || self.temps.gpu.map_or(false, |temp| temp >= GPU_WARM);
+        if !busy && self.gpu_read.map_or(false, |t| t.elapsed() < GPU_IDLE_EVERY) {
+            return;
+        }
+        self.gpu_read = Some(Instant::now());
         match self.request(script, "GPUTEMP") {
             Ok(reply) => {
                 self.temps.gpu = parse_temps(&reply).first().copied().flatten();
@@ -355,21 +381,71 @@ impl Inner {
         let Some(mode) = self.temp_mode.as_mut() else { return };
         let settings = mode.settings;
         let gpu_temp = if settings.use_gpu_temp { gpu_temp } else { cpu_temp };
-        let levels = (
-            rpm_to_level(mode.cpu.step(cpu_temp, &settings, dt.as_secs_f64())),
-            rpm_to_level(mode.gpu.step(gpu_temp, &settings, dt.as_secs_f64())),
-        );
+        let cpu_rpm = mode.cpu.step(cpu_temp, &settings, dt.as_secs_f64());
+        let gpu_rpm = mode.gpu.step(gpu_temp, &settings, dt.as_secs_f64());
+        let levels = (rpm_to_level(cpu_rpm), rpm_to_level(gpu_fan_helping(gpu_rpm, cpu_rpm)));
 
         if self.target != Some(levels) {
             let show = |t: Option<i32>| t.map_or("?".to_string(), |t| format!("{t} °C"));
             self.log(format!(
-                "Temp mode: CPU {} → {} RPM · GPU {} → {} RPM (holding {:.0} °C, limit {} °C)",
+                "Temp mode: CPU {} → {} RPM · GPU {} → {} RPM (holding {:.0}-{:.0} °C, limit {} °C)",
                 show(cpu_temp),
                 levels.0 as u32 * RPM_PER_LEVEL,
                 show(gpu_temp),
                 levels.1 as u32 * RPM_PER_LEVEL,
                 settings.aim(),
+                settings.calm_end(),
                 settings.max_temp
+            ));
+            self.target = Some(levels);
+            let _ = self.apply_held(script);
+        }
+    }
+
+    /// One step of the protection in Auto: if the laptop stays hot and the BIOS
+    /// does not speed the fans up, the app does it until things cool down.
+    fn guard_step(&mut self, script: &PathBuf, dt: Duration) {
+        let (cpu, gpu) = (self.temps.cpu.or(self.temps.bios), self.temps.gpu);
+        let show = |t: Option<i32>| t.map_or("?".to_string(), |t| format!("{t} °C"));
+        if self.guard.is_none() {
+            if self.temp_mode.is_some() || self.holds_fans() {
+                self.heat = HeatWatch::default();
+                return;
+            }
+            if !self.heat.step(cpu, gpu, dt.as_secs_f64()) {
+                return;
+            }
+            // Asked again after a while if the BIOS is doing its work
+            self.heat = HeatWatch::default();
+            let Ok((cpu_rpm, gpu_rpm, max_fan)) = self.read_fans(script) else { return };
+            if max_fan {
+                return;
+            }
+            self.guard = Guard::new(cpu_rpm, gpu_rpm);
+            if self.guard.is_none() {
+                return;
+            }
+            self.log(format!(
+                "Auto protection on: CPU {} · GPU {} and the BIOS keeps the fans at {cpu_rpm} / {gpu_rpm} RPM",
+                show(cpu),
+                show(gpu)
+            ));
+        }
+        let next = self.guard.as_mut().and_then(|g| g.step(cpu, gpu, dt.as_secs_f64()));
+        let Some((cpu_rpm, gpu_rpm)) = next else {
+            self.log(format!("Auto protection off: CPU {}, back to the BIOS curve", show(cpu)));
+            self.release();
+            let _ = self.use_bios_curve(script);
+            return;
+        };
+        let levels = (rpm_to_level(cpu_rpm), rpm_to_level(gpu_rpm));
+        if self.target != Some(levels) {
+            self.log(format!(
+                "Auto protection: CPU {} → {} RPM · GPU {} → {} RPM",
+                show(cpu),
+                levels.0 as u32 * RPM_PER_LEVEL,
+                show(gpu),
+                levels.1 as u32 * RPM_PER_LEVEL
             ));
             self.target = Some(levels);
             let _ = self.apply_held(script);
@@ -380,13 +456,15 @@ impl Inner {
     fn release(&mut self) {
         self.target = None;
         self.temp_mode = None;
+        self.guard = None;
+        self.heat = HeatWatch::default();
         self.max_on = false;
     }
 
     /// One turn of the background loop, `gap` after the previous one.
     fn step(&mut self, script: &PathBuf, gap: Duration) {
         if gap >= PAUSE_GAP && !matches!(self.sleep, Sleep::Waking { .. }) {
-            self.wake(&format!("Paused by Windows for {} s", gap.as_secs()));
+            self.wake(&format!("No answer for {} s (Windows paused the app or was too busy)", gap.as_secs()));
         }
         match self.sleep {
             Sleep::Awake => {}
@@ -414,6 +492,7 @@ impl Inner {
 
         self.read_temps(script);
         self.control_step(script, gap);
+        self.guard_step(script, gap);
         let due = self.last_applied.map_or(true, |t| t.elapsed() >= REAPPLY_EVERY);
         if self.holds_fans() && due {
             self.log("Sending the fan speed again so the BIOS keeps it");
@@ -439,6 +518,7 @@ impl Inner {
             Sleep::Awake => self.mode_name(max_fan),
             _ => "waking",
         };
+        let mode = if self.guard.is_some() { "protection" } else { mode };
         let target = self.target.map_or("-".to_string(), |(cpu, gpu)| {
             format!("{}/{} RPM", cpu as u32 * RPM_PER_LEVEL, gpu as u32 * RPM_PER_LEVEL)
         });
@@ -460,6 +540,9 @@ impl Inner {
         if self.holds_fans() {
             let _ = self.use_bios_curve(script);
         }
+        if self.guard.is_some() {
+            self.release();
+        }
     }
 
     fn wake(&mut self, reason: &str) {
@@ -467,13 +550,20 @@ impl Inner {
         self.sleep = Sleep::Waking { at: Instant::now() + WAKE_DELAY, tries: 0 };
         self.woke = Some(Instant::now());
         self.temps = Temps::default(); // from before the sleep
+        self.gpu_read = None;
     }
 
     /// After a sleep: the performance profile and the fan mode, as they were.
     /// The temperature mode starts from the speed the fans have now, with new
     /// readings and the speed it had learned.
     fn take_back(&mut self, script: &PathBuf) -> Result<(), String> {
-        self.apply_power(script)?;
+        if self.guard.is_some() {
+            // Auto starts over with new readings
+            self.use_bios_curve(script)?;
+            self.release();
+        } else {
+            self.apply_power(script)?;
+        }
         if self.temp_mode.is_some() {
             let (cpu, gpu, _) = self.read_fans(script)?;
             if let Some(mode) = self.temp_mode.as_mut() {
@@ -483,6 +573,9 @@ impl Inner {
             self.target = None; // the next step sends the speed
         } else {
             self.apply_held(script)?;
+        }
+        if let Err(e) = self.limit.after_sleep() {
+            self.log(format!("✗ 60 Hz limit after the sleep: {e}"));
         }
         self.log(format!("Awake: back to {}", self.mode_name(false)));
         Ok(())
@@ -504,12 +597,16 @@ struct FanStatus {
     max_fan: bool,
     /// "auto", "manual", "temp" or "max"
     mode: &'static str,
+    /// In Auto, the app is helping the BIOS with the heat.
+    guard: bool,
     target_cpu_rpm: Option<u32>,
     target_gpu_rpm: Option<u32>,
     /// Start and limit of the temperature mode in use [°C].
     temp_range: Option<(i32, i32)>,
     temps: Temps,
     power: Option<String>,
+    /// The 60 Hz limit is on.
+    limited: bool,
     /// Speeds the temperature mode found for the load in use, to start from
     /// them next time.
     learned_cpu_rpm: Option<u32>,
@@ -529,11 +626,13 @@ async fn get_status(state: tauri::State<'_, FanState>) -> Result<Option<FanStatu
         gpu_rpm,
         max_fan,
         mode: inner.mode_name(max_fan),
+        guard: inner.guard.is_some(),
         target_cpu_rpm: inner.target.map(|(c, _)| c as u32 * RPM_PER_LEVEL),
         target_gpu_rpm: inner.target.map(|(_, g)| g as u32 * RPM_PER_LEVEL),
         temp_range: inner.temp_mode.as_ref().map(|m| (m.settings.start_temp, m.settings.max_temp)),
         temps: inner.temps,
         power: inner.power.clone(),
+        limited: inner.limit.is_on(),
         learned_cpu_rpm: inner.temp_mode.as_ref().and_then(|m| m.cpu.learned()),
         learned_gpu_rpm: inner.temp_mode.as_ref().and_then(|m| m.gpu.learned()),
     }))
@@ -597,8 +696,9 @@ async fn set_temp_mode(
         gpu: FanControl::new(gpu_rpm, learned_gpu_rpm),
     });
     inner.log(format!(
-        "Temp mode on: {start_temp}-{max_temp} °C, {min_rpm}-{max_rpm} RPM, holding {:.0} °C, GPU fan follows {}",
+        "Temp mode on: {start_temp}-{max_temp} °C, {min_rpm}-{max_rpm} RPM, holding {:.0}-{:.0} °C, GPU fan follows {}",
         settings.aim(),
+        settings.calm_end(),
         if use_gpu_temp { "the GPU temperature" } else { "the CPU temperature" }
     ));
     inner.read_temps(&state.script);
@@ -618,7 +718,32 @@ async fn set_auto(state: tauri::State<'_, FanState>) -> Result<(), String> {
     inner.use_bios_curve(&state.script)
 }
 
-/// HP thermal profile: "eco", "balanced" or "performance". The fan mode in use
+/// Games at 60 FPS and the screen at 60 Hz, or both as the user had them.
+#[tauri::command]
+async fn set_frame_limit(state: tauri::State<'_, FanState>, on: bool) -> Result<(), String> {
+    let mut inner = state.inner.lock().unwrap();
+    if on == inner.limit.is_on() {
+        return Ok(());
+    }
+    if !on {
+        inner.log("60 Hz limit off");
+        return inner.limit.turn_off();
+    }
+    let warning = inner.limit.turn_on()?;
+    inner.log("60 Hz limit on: games up to 60 FPS, screen at 60 Hz");
+    if let Some(warning) = warning {
+        inner.log(format!("Warning: only part of the 60 Hz limit is on. {warning}"));
+    }
+    Ok(())
+}
+
+/// Refresh rates of the main screen [Hz].
+#[tauri::command]
+fn screen_rates() -> Vec<u32> {
+    display::screen_rates()
+}
+
+/// HP thermal profile: "eco" (Quiet), "omen-eco", "balanced" or "performance". The fan mode in use
 /// stays: the BIOS may drop the held speed when the profile changes, so it is
 /// sent again now and at the next step.
 #[tauri::command]
@@ -628,6 +753,11 @@ async fn set_power_mode(state: tauri::State<'_, FanState>, mode: String) -> Resu
     inner.user_is_here();
     inner.request(&state.script, &format!("POWER {code}"))?;
     inner.power = Some(mode);
+    if inner.guard.is_some() {
+        // The new profile's own curve gets its chance
+        inner.release();
+        return inner.use_bios_curve(&state.script);
+    }
     if inner.holds_fans() {
         let _ = inner.apply_held(&state.script);
         inner.last_applied = None;
@@ -790,6 +920,11 @@ fn release_fans(app: &AppHandle) {
         let _ = inner.use_bios_curve(&state.script);
     }
     inner.release();
+    if inner.limit.is_on() {
+        if let Err(e) = inner.limit.turn_off() {
+            inner.log(format!("✗ 60 Hz limit: {e}"));
+        }
+    }
     inner.helper = None;
     inner.log.record("Closed");
 }
@@ -868,6 +1003,11 @@ fn main() {
                 }
                 Err(e) => inner.log(format!("✗ No log file in {}: {e}", folder.display())),
             }
+            match inner.limit.open(&folder) {
+                Ok(true) => inner.log("60 Hz limit of the last session undone"),
+                Ok(false) => {}
+                Err(e) => inner.log(format!("✗ 60 Hz limit of the last session: {e}")),
+            }
             inner.log(format!("Using {}", script.display()));
             if !cfg!(debug_assertions) {
                 let moved = std::env::current_exe()
@@ -891,6 +1031,8 @@ fn main() {
             set_temp_mode,
             set_auto,
             set_power_mode,
+            set_frame_limit,
+            screen_rates,
             set_max_fan,
             take_log,
             show_log_file,

@@ -197,7 +197,7 @@ svg {
   min-height: 0;
   display: grid;
   grid-template-columns: 300px 1fr;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: max-content minmax(325px, 1fr);
   gap: 1rem;
   padding: 1rem 1.4rem;
   /* Small windows scroll instead of cutting cards off */
@@ -206,6 +206,10 @@ svg {
 
 .fan-section {
   grid-column: 1 / -1;
+}
+
+.card.fan-section {
+  min-height: min-content;
 }
 
 .card {
@@ -571,12 +575,79 @@ input[type=range]::-webkit-slider-thumb {
 
 .power-list {
   flex: 1;
-  justify-content: space-around;
-  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+  min-height: 116px;
 }
 
 .power-section .power-item {
-  padding: 0.45rem 0.8rem;
+  padding: 0.3rem 0.5rem;
+  gap: 0.45rem;
+  background: var(--raised);
+  font-size: 0.85rem;
+}
+
+.power-section .power-item.active {
+  background: var(--accent-soft);
+}
+
+.power-section .power-item svg {
+  width: 22px;
+  height: 22px;
+}
+
+/* 60 Hz limit */
+.limit {
+  border-top: 1px solid var(--card-edge);
+  margin-top: 0.5rem;
+  padding-top: 0.7rem;
+}
+
+.limit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.85rem;
+}
+
+.limit .hint {
+  margin-top: 0.4rem;
+  min-height: 2.6em;
+}
+
+.segment {
+  display: flex;
+  background: var(--raised);
+  border-radius: 8px;
+  padding: 2px;
+}
+
+.segment button {
+  padding: 0.25rem 0.7rem;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.segment button:hover {
+  color: var(--text);
+}
+
+.segment button.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+@media (max-width: 1110px) {
+  .fan-body {
+    grid-template-columns: 180px 1fr 300px;
+    gap: 0.8rem;
+  }
+
+  .gauges {
+    gap: 0.8rem;
+  }
 }
 
 /* ---------- Monitoring ---------- */
