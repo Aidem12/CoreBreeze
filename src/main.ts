@@ -10,7 +10,7 @@ import {
 import {
     Mode, PowerMode, TempSettings, presets, powerModes, clampRpm, clampStart,
     RPM_MIN, RPM_MAX, RPM_STEP, RPM_LOW_WARNING, GAUGE_MAX_RPM,
-    TEMP_MIN, TEMP_MAX, START_MIN, RANGE_MIN, heldRange,
+    TEMP_MIN, TEMP_MAX, START_MIN, RANGE_MIN, halfWay,
 } from './modes'
 
 interface FanStatus {
@@ -273,10 +273,10 @@ function fillTempForm(settings: TempSettings) {
 
 function updateTempHint() {
     const s = readTempForm()
+    const half = halfWay(s)
     tempValue.textContent = String(s.maxTemp)
     tempHint.textContent =
-        `Finds the speed that holds about ${heldRange(s).join('-')} °C. ` +
-        `Above ${s.maxTemp} °C it opens gradually to full speed.`
+        `About ${half.rpm} RPM at ${half.temp} °C and ${s.maxRpm} at ${s.maxTemp} °C; above that it opens to full speed.`
 }
 
 // ---------- Actions ----------

@@ -392,13 +392,12 @@ impl Inner {
         if self.target != Some(levels) {
             let show = |t: Option<i32>| t.map_or("?".to_string(), |t| format!("{t} °C"));
             self.log(format!(
-                "Temp mode: CPU {} → {} RPM · GPU {} → {} RPM (holding {:.0}-{:.0} °C, limit {} °C)",
+                "Temp mode: CPU {} → {} RPM · GPU {} → {} RPM (range {}-{} °C)",
                 show(cpu_temp),
                 levels.0 as u32 * RPM_PER_LEVEL,
                 show(gpu_temp),
                 levels.1 as u32 * RPM_PER_LEVEL,
-                settings.aim(),
-                settings.calm_end(),
+                settings.start_temp,
                 settings.max_temp
             ));
             self.target = Some(levels);
@@ -703,9 +702,7 @@ async fn set_temp_mode(
         gpu: FanControl::new(gpu_rpm, learned_gpu_rpm),
     });
     inner.log(format!(
-        "Temp mode on: {start_temp}-{max_temp} °C, {min_rpm}-{max_rpm} RPM, holding {:.0}-{:.0} °C, GPU fan follows {}",
-        settings.aim(),
-        settings.calm_end(),
+        "Temp mode on: {start_temp}-{max_temp} °C, {min_rpm}-{max_rpm} RPM, GPU fan follows {}",
         if use_gpu_temp { "the GPU temperature" } else { "the CPU temperature" }
     ));
     inner.read_temps(&state.script);

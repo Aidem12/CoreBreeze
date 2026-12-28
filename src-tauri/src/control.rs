@@ -18,8 +18,8 @@ pub const FULL_RPM: u32 = 5800;
 // Temperature mode, from CoreSense: a slow PI control on filtered readings.
 /// Where between the start and the limit the temperature is held (0-1).
 const AIM: f64 = 0.65;
-/// Degrees below the limit where the speed starts to rise. From the aim up to
-/// here the temperature is fine: more speed would only be more noise.
+/// Degrees below the limit where the learned speed starts to rise. From the aim
+/// up to here the curve of CONTAIN is enough.
 const CALM_END: f64 = 3.0;
 /// Below this many degrees under the limit the fan may be faster than needed,
 /// say after a hot moment: it goes down one step and waits for the heatsink to
@@ -39,6 +39,16 @@ const RELAPSES: u32 = 2;
 const RELAPSE_WAIT: f64 = 300.0;
 const EASE: f64 = 100.0; // RPM per degree
 const EASE_MAX: f64 = 400.0; // RPM
+/// Between the start and the limit the fan never runs slower than a curve that
+/// goes from the lowest speed to the user's top RPM: the speed rises on the way
+/// up, not at the limit. The exponent keeps it quiet near the start.
+const CONTAIN: f64 = 1.5;
+/// How fast that minimum comes down [RPM per second], and how slowly for
+/// RELAPSE_WAIT seconds after it had to go back up: the load comes and goes.
+const CONTAIN_DOWN: f64 = 20.0;
+const CONTAIN_WARY_DOWN: f64 = 4.0;
+/// Having come down by this much [RPM] is enough to notice it.
+const CONTAIN_DIP: f64 = 100.0;
 /// Degrees above the limit over which the speed opens from the user's top RPM
 /// to FULL_RPM, instead of jumping there at the limit.
 const MARGIN: f64 = 8.0;
@@ -132,12 +142,12 @@ pub struct TempSettings {
 
 impl TempSettings {
     /// Lowest temperature the control tries to hold.
-    pub fn aim(&self) -> f64 {
+    fn aim(&self) -> f64 {
         self.start_temp as f64 + AIM * (self.max_temp - self.start_temp) as f64
     }
 
-    /// Highest temperature that is still left alone.
-    pub fn calm_end(&self) -> f64 {
+    /// From here on the learned speed rises too.
+    fn calm_end(&self) -> f64 {
         (self.max_temp as f64 - CALM_END).max(self.aim() + DEADBAND)
     }
 
@@ -149,6 +159,13 @@ impl TempSettings {
     /// Where the margin above the limit ends and the fans run at full speed.
     fn ceiling(&self) -> f64 {
         (self.max_temp as f64 + MARGIN).min(CEILING_MAX)
+    }
+
+    /// Lowest speed allowed at this temperature, see CONTAIN.
+    fn contain_rpm(&self, temp: f64) -> f64 {
+        let (min, max, start) = (self.min_rpm as f64, self.max_rpm as f64, self.start_temp as f64);
+        let way = ((temp - start) / (self.max_temp as f64 - start)).clamp(0.0, 1.0);
+        min + (max - min).max(0.0) * way.powf(CONTAIN)
     }
 
     fn full_rpm(&self) -> f64 {
@@ -231,6 +248,11 @@ pub struct FanControl {
     warm_floor: bool,
     /// Time since the last step down.
     eased: f64,
+    /// Lowest speed allowed by the curve of CONTAIN, falling slowly; the last
+    /// speed it rose to, and the time since it had to go back up.
+    contained: f64,
+    contained_top: f64,
+    since_dip: f64,
     /// Speed held when the last hot moment began, until the first step down.
     before_heat: Option<f64>,
     /// Hot moments in a row that came soon after a step down.
@@ -262,6 +284,9 @@ impl FanControl {
             quick: true,
             warm_floor: false,
             eased: RELAPSE,
+            contained: 0.0,
+            contained_top: 0.0,
+            since_dip: RELAPSE_WAIT,
             before_heat: None,
             relapses: 0,
             engaged: false,
@@ -316,6 +341,8 @@ impl FanControl {
             self.hold = self.learned.or(self.hold);
         } else if peak < start - RELEASE {
             self.engaged = false;
+            self.contained = 0.0;
+            self.contained_top = 0.0;
         }
 
         let warm = WARM.max(s.start_temp);
@@ -394,6 +421,9 @@ impl FanControl {
             self.before_heat = Some(hold);
             self.relapses = if self.eased < RELAPSE { self.relapses + 1 } else { 0 };
         }
+        if self.quick {
+            self.contain(s.contain_rpm(peak), dt);
+        }
         self.eased += dt;
         let wait = if self.relapses >= RELAPSES { RELAPSE_WAIT } else { EASE_EVERY };
         let spare = s.ease_to() - peak;
@@ -417,7 +447,28 @@ impl FanControl {
             // The hotter, the less it waits for the learned speed
             want += (top - want) * ((temp - limit) / (s.ceiling() - limit)).min(1.0);
         }
-        want
+        want.max(self.contained)
+    }
+
+    /// Moves the minimum of CONTAIN towards `rpm`: up at once, down slowly.
+    fn contain(&mut self, rpm: f64, dt: f64) {
+        self.since_dip += dt;
+        if rpm > self.contained {
+            if self.contained_top - self.contained >= CONTAIN_DIP {
+                self.since_dip = 0.0;
+            }
+            self.contained = rpm;
+            self.contained_top = rpm;
+            return;
+        }
+        let down = if self.cold >= COLD_AFTER {
+            COLD_DOWN
+        } else if self.since_dip < RELAPSE_WAIT {
+            CONTAIN_WARY_DOWN
+        } else {
+            CONTAIN_DOWN
+        };
+        self.contained = rpm.max(self.contained - down * dt);
     }
 
     fn learn(&mut self, peak: f64, s: &TempSettings, dt: f64) {
@@ -612,16 +663,18 @@ mod tests {
         let cold = hottest(&play(&mut first, 1500, game));
         let learned = first.learned().expect("a steady game is learned");
         let warm = hottest(&play(&mut FanControl::new(2000, Some(learned)), 1500, game));
-        assert!(warm < cold - 2.0, "{warm} vs {cold}");
+        // The curve already keeps the first game under the limit
+        assert!(cold < 79.0 && warm < cold + 0.1, "{warm} vs {cold}");
     }
 
     #[test]
-    fn below_the_limit_more_speed_is_not_asked_for() {
-        // 2026-12-27, range 55-75: at 72 degrees it went from 3500 to 4700 RPM
+    fn below_the_limit_the_speed_does_not_run_away() {
+        // 2026-12-27, range 55-75: at 72 degrees it went from 3500 to 4700 RPM.
+        // Now it stops at the curve, however long it lasts
         let s = TempSettings { start_temp: 55, max_temp: 75, min_rpm: 1000, max_rpm: 5000, use_gpu_temp: true };
         let mut control = FanControl::new(3500, None);
         let rpm = (0..400).map(|_| control.step(Some(72), &s, DT)).last();
-        assert_eq!(rpm, Some(3500));
+        assert!((3900..=4200).contains(&rpm.unwrap()), "{rpm:?}");
         let rpm = (0..100).map(|_| control.step(Some(76), &s, DT)).last();
         assert!(rpm > Some(4000), "{rpm:?}");
     }
@@ -696,8 +749,20 @@ mod tests {
     fn after_the_heat_it_settles_on_a_lower_speed() {
         let run = simulate(3300, 2400, |t| if (600.0..900.0).contains(&t) { 92.0 } else { 62.0 });
         let last = &run[600..];
-        assert!(last.iter().all(|r| r.0 < 78.0 && r.1 < 3000), "{last:?}");
+        assert!(last.iter().all(|r| r.0 < 74.0 && r.1 < 3300), "{last:?}");
         assert!(spread(last) <= 150, "spread {}", spread(last));
+    }
+
+    #[test]
+    fn a_game_that_warms_up_slowly_is_contained_before_the_limit() {
+        // 2026-12-27 23:09-23:53: 2000 RPM all the way from 71 to 79 degrees,
+        // then 85 degrees and 4600 RPM
+        assert!((2800..3100).contains(&(U.contain_rpm(71.0) as u32)));
+        let game = |t: f64| if t < 120.0 { 15.0 } else { (50.0 + (t - 120.0) / 107.0).min(64.0) };
+        let run = simulate(1100, 3000, game);
+        assert!(run.iter().all(|r| r.0 < 75.0 && r.1 < 3700), "{run:?}");
+        // The speed goes up with the temperature, without sudden jumps
+        assert!(run[80..].windows(2).all(|r| r[1].1.abs_diff(r[0].1) <= 130), "{run:?}");
     }
 
     #[test]

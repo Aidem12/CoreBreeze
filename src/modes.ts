@@ -20,13 +20,15 @@ export const START_MIN = 40
 export const RANGE_MIN = 10
 /** Where the start was before it could be chosen: this far below the limit. */
 const RANGE_DEFAULT = 20
-/** The part of the range where the speed is left alone (AIM and CALM_END in control.rs). */
-const TEMP_AIM = 0.65
-const TEMP_CALM_END = 3
+/** Shape of the lowest speed between the start and the limit (CONTAIN in control.rs). */
+const CONTAIN = 1.5
 
-export function heldRange(s: TempSettings): [number, number] {
-    const aim = s.startTemp + TEMP_AIM * (s.maxTemp - s.startTemp)
-    return [Math.round(aim), Math.round(Math.max(s.maxTemp - TEMP_CALM_END, aim + 1))]
+/** A temperature on the way to the limit and the speed the fan has there at least. */
+export function halfWay(s: TempSettings): { temp: number; rpm: number } {
+    const temp = Math.round(s.startTemp + 0.6 * (s.maxTemp - s.startTemp))
+    const way = (temp - s.startTemp) / (s.maxTemp - s.startTemp)
+    const rpm = s.minRpm + Math.max(s.maxRpm - s.minRpm, 0) * way ** CONTAIN
+    return { temp, rpm: Math.round(rpm / 100) * 100 }
 }
 
 export interface TempSettings {
